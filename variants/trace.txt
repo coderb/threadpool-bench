@@ -1,0 +1,5 @@
+# label  client-tfm  dotnet-root  settings
+# 4 W and 16 W with the pool trace on: each run writes a trace into traces/4w or traces/16w, which must exist, holding
+# the trace's last 6.5 s after start.
+4w-trace   net11.0  pr138808-18c3d46-trace       DOTNET_STARTUP_HOOKS={repo}/scripts/trace/hook/bin/Release/net11.0/TraceHook.dll TPTRACE_DIR={repo}/traces/4w TPTRACE_STOP_MS=6500
+16w-trace  net11.0  pr138808-18c3d46-ceil-trace  DOTNET_STARTUP_HOOKS={repo}/scripts/trace/hook/bin/Release/net11.0/TraceHook.dll TPTRACE_DIR={repo}/traces/16w TPTRACE_STOP_MS=6500

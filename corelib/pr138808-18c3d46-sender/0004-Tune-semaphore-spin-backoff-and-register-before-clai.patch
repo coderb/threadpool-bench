@@ -1,0 +1,218 @@
+From 9c2d5d7ef4aa032eb2b35a09c753ec16e3e90104 Mon Sep 17 00:00:00 2001
+From: vsadov <vsadov@microsoft.com>
+Date: Mon, 14 Dec 2026 13:10:38 -0800
+Subject: [PATCH] Tune semaphore spin backoff and register before claiming
+
+Register below the spinner cap before polling for a pending signal so
+the first poll can record the claim. Preserve the one-shot fast path
+and the slow-path direct claim at the cap.
+
+Cap the jitter range at eight spins per observed spinner, bounded by
+the global cap. Keep contended retry backoff unchanged. After the first
+64 spins, check the deadline at each poll and yield after at least 64
+spins have accumulated since the last yield.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ .../src/System/Threading/Backoff.cs           | 28 +++++++--
+ .../LowLevelLifoSemaphore.MultiThreading.cs   | 63 ++++++++++++-------
+ .../System/Threading/LowLevelLifoSemaphore.cs |  8 +--
+ 3 files changed, 69 insertions(+), 30 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/Backoff.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/Backoff.cs
+index 2377016e9b4163..a64c2e10ed0776 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/Backoff.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/Backoff.cs
+@@ -23,12 +23,9 @@ internal static unsafe int Exponential(uint attempt)
+             if (attempt > 0)
+             {
+                 attempt = Math.Min(attempt, MaxExponentialBackoffBits);
+-                // We will backoff for some random number of spins that roughly grows as attempt^2
+-                // No need for much randomness here, randomness is "good to have", we could do without it,
+-                // so we will just cheaply hash in the stack location.
++                // Hash the stack address for cheap jitter without maintaining random state.
+                 uint rand = (uint)&attempt * 2654435769u;
+-                // Set the highmost bit to ensure minimum number of spins is exponentially increasing.
+-                // It basically guarantees that we spin at least 0, 1, 2, 4, 8, 16, times, and so on
++                // Set the high bit so the spin count falls in [2^(attempt - 1), 2^attempt).
+                 rand |= (1u << 31);
+                 uint spins = rand >> (byte)(32 - attempt);
+                 Thread.SpinWait((int)spins);
+@@ -37,5 +34,26 @@ internal static unsafe int Exponential(uint attempt)
+ 
+             return 0;
+         }
++
++        // Attempt 0 does not spin. Starting at attempt 1, the exclusive spin limit doubles from 2
++        // until it reaches maxSpinsExclusive or the global cap, whichever is smaller.
++        internal static unsafe int Exponential(uint attempt, uint maxSpinsExclusive)
++        {
++            Debug.Assert(maxSpinsExclusive >= 2);
++
++            if (attempt > 0)
++            {
++                // Advance the stack-based seed on every attempt so the jitter varies even at the cap.
++                uint rand = ((uint)&attempt + attempt) * 2654435769u;
++                uint limit = Math.Min(1u << (int)Math.Min(attempt, MaxExponentialBackoffBits), maxSpinsExclusive);
++
++                // Setting the high bit before scaling keeps the jittered spin count in [limit / 2, limit).
++                int spins = (int)(((ulong)(rand | (1u << 31)) * limit) >> 32);
++                Thread.SpinWait(spins);
++                return spins;
++            }
++
++            return 0;
++        }
+     }
+ }
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+index d86d5277c1adb1..14fae48e2a0fef 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+@@ -8,6 +8,12 @@ namespace System.Threading;
+ 
+ internal sealed partial class LowLevelLifoSemaphore
+ {
++    // Let a lone spinner poll frequently while spreading out competing polls as more spinners arrive.
++    private const uint BackoffSpinsPerSpinner = 8;
++
++    // After the initial spins, the processor is yielded once at least SpinsPerYield spins have accumulated since the last yield.
++    private const int SpinsPerYield = 64;
++
+     private bool WaitSlow(int timeoutMs, out int claimCapStep)
+     {
+         RuntimeFeature.ThrowIfBlockingIsNotSupported(timeoutMs);
+@@ -15,22 +21,24 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+ 
+         if (!Environment.IsSingleProcessor && _maxSpinLimitScaled != 0)
+         {
+-            // Atomically claim an available signal, register as a spinner if below the spinner cap (so signals it can claim do
+-            // not wake a parked waiter), or register directly as a waiter when the cap is full (recording the start timestamp so
+-            // the subsequent wake serves as a cap trial).
++            // Atomically register as a spinner if below the spinner cap (so signals it can claim do not wake a parked waiter),
++            // otherwise claim an available signal, or register directly as a waiter when the cap is full (recording the start
++            // timestamp so the subsequent wake serves as a cap trial). Below the cap, a pending signal is claimed by the first
++            // poll of the spin loop, which records the claim, rather than here: claiming it here would return a thread that
++            // just found no work to the work queues sooner, where it competes with the active worker for continuations.
+             int spinnerCap = Volatile.Read(ref _spinnerCap) >> SpinnerCapShift;
+             Counts counts = _separated._counts.ReadAtomic();
+             uint collisionCount = 0;
+             while (true)
+             {
+                 Counts newCounts = counts;
+-                if (counts.SignalCount != 0)
++                if (counts.SpinnerCount < spinnerCap)
+                 {
+-                    newCounts.DecrementSignalCount();
++                    newCounts.IncrementSpinnerCount();
+                 }
+-                else if (counts.SpinnerCount < spinnerCap)
++                else if (counts.SignalCount != 0)
+                 {
+-                    newCounts.IncrementSpinnerCount();
++                    newCounts.DecrementSignalCount();
+                 }
+                 else if (timeoutMs != 0)
+                 {
+@@ -44,17 +52,18 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+                 Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
+                 if (countsBeforeUpdate == counts)
+                 {
+-                    if (counts.SignalCount != 0)
++                    if (counts.SpinnerCount < spinnerCap)
+                     {
+-                        return true;
++                        counts = newCounts;
++                        break;
+                     }
+ 
+-                    if (counts.SpinnerCount >= spinnerCap)
++                    if (counts.SignalCount != 0)
+                     {
+-                        return WaitAsWaiter(timeoutMs, Stopwatch.GetTimestamp(), refusedByCap: true, out claimCapStep);
++                        return true;
+                     }
+ 
+-                    break;
++                    return WaitAsWaiter(timeoutMs, Stopwatch.GetTimestamp(), refusedByCap: true, out claimCapStep);
+                 }
+ 
+                 if (countsBeforeUpdate.SignalCount == 0)
+@@ -72,14 +81,18 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+             int spinLimitScaled = SpinLimitScaled();
+             long spinLimitTicks = ScaledUsecToTicks(spinLimitScaled);
+ 
+-            // Spin-wait without reading the clock or yielding for InitialSpinIterations, then yield and check the deadline
+-            // on each subsequent iteration.
++            // Poll without reading the clock or yielding for InitialSpins, then check the deadline on each subsequent poll
++            // and yield once per SpinsPerYield spins. The backoff ceiling follows the spinner count last observed.
++            int initialSpins = InitialSpins;
++            int spinsSinceYield = 0;
+             uint iteration = 0;
+             while (true)
+             {
+-                Backoff.Exponential(iteration++);
++                int spins = Backoff.Exponential(iteration++, BackoffSpinsPerSpinner * counts.SpinnerCount);
++                initialSpins -= spins;
++                spinsSinceYield += spins;
+ 
+-                counts = _separated._counts;
++                counts = _separated._counts.ReadAtomic();
+                 if (counts.SignalCount != 0)
+                 {
+                     Counts newCounts = counts;
+@@ -91,15 +104,23 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+                         claimCapStep = RecordSpinClaim(waitStartTick, spinLimitScaled);
+                         return true;
+                     }
++
++                    counts = countsBeforeUpdate;
+                 }
+ 
+-                if (iteration > InitialSpinIterations)
++                if (initialSpins > 0)
+                 {
+-                    if (Stopwatch.GetTimestamp() - waitStartTick >= spinLimitTicks)
+-                    {
+-                        break;
+-                    }
++                    continue;
++                }
++
++                if (Stopwatch.GetTimestamp() - waitStartTick >= spinLimitTicks)
++                {
++                    break;
++                }
+ 
++                if (spinsSinceYield >= SpinsPerYield)
++                {
++                    spinsSinceYield = 0;
+                     Thread.UninterruptibleSleep0();
+                 }
+             }
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+index b5db86de06b057..262921d6522a37 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+@@ -29,7 +29,8 @@ internal sealed partial class LowLevelLifoSemaphore
+         //    and bounded below by max(MinSpinLimitUsec, W / 2^SpinLowerLimitWakeShift). Signal arrivals in the upper half of the
+         //    active spin limit up to the cut-off step the estimate up by a fraction of the wake latency they would save; arrivals
+         //    at or past the cut-off step it down by the same fraction of the wasted spin (see RecordSpinArrival). The first
+-        //    InitialSpinIterations iterations do not read the clock or yield; subsequent iterations yield and check the deadline.
++        //    InitialSpins spins do not read the clock or yield; subsequent polls check the deadline and yield once per
++        //    SpinsPerYield spins.
+         //
+         // 3. Concurrent spinner cap (_spinnerCap):
+         //    Limits how many threads spin simultaneously; threads arriving when SpinnerCount has reached the cap register
+@@ -56,9 +57,8 @@ internal sealed partial class LowLevelLifoSemaphore
+         private const int SpinUpperLimitWakeFactor = 4;
+         private const int DynamicSpinLimitStepShift = 4;
+ 
+-        // The first iterations of a spin busy-wait without reading the clock or yielding: with exponential backoff,
+-        // 6 iterations spin-wait 63-120 units (~2-5 us, matching MinSpinLimitUsec) to catch in-flight hand-offs.
+-        private const int InitialSpinIterations = 6;
++        // The first InitialSpins spins poll without reading the clock or yielding (~2.5-3.5 us, within MinSpinLimitUsec).
++        private const int InitialSpins = 64;
+ 
+         // Spinner cap constants (fixed-point with SpinnerCapOne representing 1.0 spinner; 1/2^SpinnerCapStepShift spinner per W).
+         private const int SpinnerCapShift = 16;

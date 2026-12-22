@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: threadpool-bench <threadpool-bench@example.invalid>
+Date: Tue, 22 Dec 2026 00:00:00 +0000
+Subject: [PATCH 9/9] Trace when work and signals reach the pool, and each spin
+
+---
+ .../LowLevelLifoSemaphore.MultiThreading.cs   | 74 +++++++++++++++++++
+ .../System/Threading/LowLevelLifoSemaphore.cs |  2 +
+ .../System/Threading/ThreadPoolWorkQueue.cs   |  2 +
+ 3 files changed, 78 insertions(+)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+index 9d0d737151c..1c750c54be5 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+@@ -63,6 +63,7 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+                         return true;
+                     }
+ 
++                    PoolTrace.Add(PoolTrace.Refused);
+                     return WaitAsWaiter(timeoutMs, Stopwatch.GetTimestamp(), refusedByCap: true, out claimCapStep);
+                 }
+ 
+@@ -78,6 +79,7 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+             }
+ 
+             long waitStartTick = Stopwatch.GetTimestamp();
++            PoolTrace.Add(PoolTrace.SpinStart);
+             int spinLimitScaled = SpinLimitScaled();
+             long spinLimitTicks = ScaledUsecToTicks(spinLimitScaled);
+ 
+@@ -162,6 +164,7 @@ private bool UnregisterSpinner(int timeoutMs, long waitStartTick, int spinLimitS
+                 }
+ 
+                 RecordSpinRunOut(spinLimitScaled);
++                PoolTrace.Add(PoolTrace.RunOut);
+ 
+                 if (timeoutMs == 0)
+                 {
+@@ -188,6 +191,7 @@ private int RecordSpinClaim(long spinStartTick, int spinLimitScaled)
+     {
+         long arrivalTicks = Stopwatch.GetTimestamp() - spinStartTick;
+         RecordSpinArrival(arrivalTicks);
++        PoolTrace.Add(PoolTrace.Claim);
+ 
+         // Cap the charged spin time at spinLimitScaled so off-CPU preemption time is not counted as wasted spinning.
+         return WastedSpinCapStep(Math.Max(1, Math.Min(ToScaledUsec(arrivalTicks), spinLimitScaled)));
+@@ -197,3 +201,73 @@ private int RecordSpinClaim(long spinStartTick, int spinLimitScaled)
+     private static long ScaledUsecToTicks(int scaled) =>
+         Stopwatch.Frequency * scaled / (1_000_000L << UsecScaleShift);
+ }
++
++// Per-thread rings of timestamped events, dumped by a startup hook through reflection.
++internal static class PoolTrace
++{
++    internal const int EnqueueExternal = 1, EnqueueWorker = 2, Signal = 3, SpinStart = 4, Claim = 5, RunOut = 6, Refused = 7, Woken = 8;
++    private const int Size = 1 << 16;
++
++    private sealed class Ring
++    {
++        internal readonly long[] Events = new long[Size];
++        internal long Count;
++    }
++
++    [ThreadStatic]
++    private static Ring? t_ring;
++
++    private static readonly System.Collections.Generic.List<Ring> s_rings = new();
++    private static volatile bool s_stopped;
++
++    // Stop and Dump are only called through reflection, so the trimmer needs telling.
++    [System.Diagnostics.CodeAnalysis.DynamicDependency(nameof(Stop))]
++    [System.Diagnostics.CodeAnalysis.DynamicDependency(nameof(Dump))]
++    internal static void Add(int kind)
++    {
++        if (s_stopped)
++        {
++            return;
++        }
++
++        Ring ring = t_ring ?? Create();
++        ring.Events[(int)(ring.Count & (Size - 1))] = (Stopwatch.GetTimestamp() << 4) | (long)kind;
++        ring.Count++;
++    }
++
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static Ring Create()
++    {
++        Ring ring = new Ring();
++        lock (s_rings)
++        {
++            s_rings.Add(ring);
++        }
++
++        t_ring = ring;
++        return ring;
++    }
++
++    private static void Stop() => s_stopped = true;
++
++    // Per ring: its total event count, the number kept, then the kept events oldest first.
++    private static long[] Dump()
++    {
++        var all = new System.Collections.Generic.List<long>();
++        lock (s_rings)
++        {
++            foreach (Ring ring in s_rings)
++            {
++                long kept = Math.Min(ring.Count, Size);
++                all.Add(ring.Count);
++                all.Add(kept);
++                for (long i = ring.Count - kept; i < ring.Count; i++)
++                {
++                    all.Add(ring.Events[(int)(i & (Size - 1))]);
++                }
++            }
++        }
++
++        return all.ToArray();
++    }
++}
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+index 53cc86510f1..6630b30ef3f 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+@@ -344,6 +344,7 @@ private bool WaitAsWaiter(int timeoutMs, long waitStartTimestamp, bool refusedBy
+ 
+         public void Signal()
+         {
++            PoolTrace.Add(PoolTrace.Signal);
+             // Increment signal count. This enables one-shot acquire.
+             Counts counts = _separated._counts.InterlockedIncrementSignalCount();
+             MaybeWakeWaiter(counts);
+@@ -428,6 +429,7 @@ private bool Block(int timeoutMs, long waitStartTimestamp, bool refusedByCap, ou
+                     }
+ 
+                     RecordWakeLatency(blockerNode);
++                    PoolTrace.Add(PoolTrace.Woken);
+ 
+                     claimCapStep = blockerNode._capStep;
+                     blockerNode._capStep = 0;
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
+index 68614c28e1a..c70ce7052d8 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
+@@ -610,6 +610,7 @@ public void RefreshLoggingEnabledFull()
+         public void Enqueue(object callback, bool forceGlobal)
+         {
+             Debug.Assert((callback is IThreadPoolWorkItem) ^ (callback is Task));
++            PoolTrace.Add(ThreadPoolWorkQueueThreadLocals.threadLocals is null ? PoolTrace.EnqueueExternal : PoolTrace.EnqueueWorker);
+ 
+             if (_loggingEnabled && FrameworkEventSource.Log.IsEnabled())
+                 FrameworkEventSource.Log.ThreadPoolEnqueueWorkObject(callback);
+@@ -693,6 +694,7 @@ public void EnqueueAtHighPriority(object workItem)
+             if (_loggingEnabled && FrameworkEventSource.Log.IsEnabled())
+                 FrameworkEventSource.Log.ThreadPoolEnqueueWorkObject(workItem);
+ 
++            PoolTrace.Add(PoolTrace.EnqueueExternal);
+             highPriorityWorkItems.Enqueue(workItem);
+ 
+             ThreadPool.NotifyExternalWorkItemQueued();
+-- 
+2.53.0
+

@@ -1,0 +1,209 @@
+From 41e40f84b6f40ff857955c02911ce4bee8af92ab Mon Sep 17 00:00:00 2001
+From: vsadov <vsadov@microsoft.com>
+Date: Mon, 14 Dec 2026 05:37:44 -0800
+Subject: [PATCH] Keep WaitSlow small after atomic spinner registration
+
+The CAS-loop registration grew WaitSlow from 395 to 484 bytes of IL, so
+Tier-1 stopped inlining SpinLimitScaled and RecordSpinClaim into it. Move
+the cold unregister loop that runs after a spin runs out into a
+NoInlining UnregisterSpinner, and mark SpinLimitScaled and RecordSpinClaim
+AggressiveInlining. WaitSlow is now 389 bytes of IL.
+
+Also:
+- Compute the spin limit only after registering as a spinner, not when
+  the registration claims a signal or parks a thread refused by the cap.
+  Spinning is gated on _maxSpinLimitScaled != 0, which is equivalent to
+  SpinLimitScaled() > 0.
+- Read the spinner cap once before the registration loop.
+- When a CAS fails because a signal arrived, retry right away with the
+  observed counts to claim it, instead of backing off and re-reading.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ .../LowLevelLifoSemaphore.MultiThreading.cs   | 102 +++++++++++-------
+ .../System/Threading/LowLevelLifoSemaphore.cs |   1 +
+ 2 files changed, 63 insertions(+), 40 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+index 064ff631b8aebc..d86d5277c1adb1 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+@@ -13,27 +13,24 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+         RuntimeFeature.ThrowIfBlockingIsNotSupported(timeoutMs);
+         claimCapStep = 0;
+ 
+-        int spinLimitScaled = Environment.IsSingleProcessor ? 0 : SpinLimitScaled();
+-        if (spinLimitScaled > 0)
++        if (!Environment.IsSingleProcessor && _maxSpinLimitScaled != 0)
+         {
+             // Atomically claim an available signal, register as a spinner if below the spinner cap (so signals it can claim do
+             // not wake a parked waiter), or register directly as a waiter when the cap is full (recording the start timestamp so
+             // the subsequent wake serves as a cap trial).
++            int spinnerCap = Volatile.Read(ref _spinnerCap) >> SpinnerCapShift;
++            Counts counts = _separated._counts.ReadAtomic();
+             uint collisionCount = 0;
+             while (true)
+             {
+-                Counts counts = _separated._counts.ReadAtomic();
+                 Counts newCounts = counts;
+-                bool registerAsSpinner = false;
+-
+                 if (counts.SignalCount != 0)
+                 {
+                     newCounts.DecrementSignalCount();
+                 }
+-                else if (counts.SpinnerCount < (Volatile.Read(ref _spinnerCap) >> SpinnerCapShift))
++                else if (counts.SpinnerCount < spinnerCap)
+                 {
+                     newCounts.IncrementSpinnerCount();
+-                    registerAsSpinner = true;
+                 }
+                 else if (timeoutMs != 0)
+                 {
+@@ -52,7 +49,7 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+                         return true;
+                     }
+ 
+-                    if (!registerAsSpinner)
++                    if (counts.SpinnerCount >= spinnerCap)
+                     {
+                         return WaitAsWaiter(timeoutMs, Stopwatch.GetTimestamp(), refusedByCap: true, out claimCapStep);
+                     }
+@@ -60,10 +57,19 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+                     break;
+                 }
+ 
+-                Backoff.Exponential(collisionCount++);
++                if (countsBeforeUpdate.SignalCount == 0)
++                {
++                    Backoff.Exponential(collisionCount++);
++                    counts = _separated._counts.ReadAtomic();
++                }
++                else
++                {
++                    counts = countsBeforeUpdate;
++                }
+             }
+ 
+             long waitStartTick = Stopwatch.GetTimestamp();
++            int spinLimitScaled = SpinLimitScaled();
+             long spinLimitTicks = ScaledUsecToTicks(spinLimitScaled);
+ 
+             // Spin-wait without reading the clock or yielding for InitialSpinIterations, then yield and check the deadline
+@@ -73,7 +79,7 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+             {
+                 Backoff.Exponential(iteration++);
+ 
+-                Counts counts = _separated._counts;
++                counts = _separated._counts;
+                 if (counts.SignalCount != 0)
+                 {
+                     Counts newCounts = counts;
+@@ -98,49 +104,65 @@ private bool WaitSlow(int timeoutMs, out int claimCapStep)
+                 }
+             }
+ 
+-            // Atomically unregister as a spinner and either claim a signal that arrived since the last check or register as a
+-            // waiter, ensuring no signal counted against this spinner is left without a wake.
+-            collisionCount = 0;
+-            while (true)
++            return UnregisterSpinner(timeoutMs, waitStartTick, spinLimitScaled, out claimCapStep);
++        }
++
++        return WaitNoSpin(timeoutMs);
++    }
++
++    // Atomically unregisters a timed-out spinner and either claims a signal that arrived since the last check or registers as a
++    // waiter, ensuring no signal counted against this spinner is left without a wake.
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private bool UnregisterSpinner(int timeoutMs, long waitStartTick, int spinLimitScaled, out int claimCapStep)
++    {
++        claimCapStep = 0;
++        Counts counts = _separated._counts.ReadAtomic();
++        uint collisionCount = 0;
++        while (true)
++        {
++            Counts newCounts = counts;
++            newCounts.DecrementSpinnerCount();
++            if (counts.SignalCount != 0)
++            {
++                newCounts.DecrementSignalCount();
++            }
++            else if (timeoutMs != 0)
++            {
++                newCounts.IncrementWaiterCount();
++            }
++
++            Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
++            if (countsBeforeUpdate == counts)
+             {
+-                Counts counts = _separated._counts.ReadAtomic();
+-                Counts newCounts = counts;
+-                newCounts.DecrementSpinnerCount();
+                 if (counts.SignalCount != 0)
+                 {
+-                    newCounts.DecrementSignalCount();
+-                }
+-                else if (timeoutMs != 0)
+-                {
+-                    newCounts.IncrementWaiterCount();
++                    claimCapStep = RecordSpinClaim(waitStartTick, spinLimitScaled);
++                    return true;
+                 }
+ 
+-                Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
+-                if (countsBeforeUpdate == counts)
+-                {
+-                    if (counts.SignalCount != 0)
+-                    {
+-                        claimCapStep = RecordSpinClaim(waitStartTick, spinLimitScaled);
+-                        return true;
+-                    }
+-
+-                    RecordSpinRunOut(spinLimitScaled);
++                RecordSpinRunOut(spinLimitScaled);
+ 
+-                    if (timeoutMs == 0)
+-                    {
+-                        return false;
+-                    }
+-
+-                    return WaitAsWaiter(timeoutMs, waitStartTick, refusedByCap: false, out claimCapStep);
++                if (timeoutMs == 0)
++                {
++                    return false;
+                 }
+ 
++                return WaitAsWaiter(timeoutMs, waitStartTick, refusedByCap: false, out claimCapStep);
++            }
++
++            if (countsBeforeUpdate.SignalCount == 0)
++            {
+                 Backoff.Exponential(collisionCount++);
++                counts = _separated._counts.ReadAtomic();
++            }
++            else
++            {
++                counts = countsBeforeUpdate;
+             }
+         }
+-
+-        return WaitNoSpin(timeoutMs);
+     }
+ 
++    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+     private int RecordSpinClaim(long spinStartTick, int spinLimitScaled)
+     {
+         long arrivalTicks = Stopwatch.GetTimestamp() - spinStartTick;
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+index 59c65096b25e29..b5db86de06b057 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+@@ -607,6 +607,7 @@ private int SpinUpperLimitScaled() =>
+             Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled * SpinUpperLimitWakeFactor);
+ 
+         // Active spin limit for a spin starting now, or 0 when spinning is disabled.
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private int SpinLimitScaled() =>
+             _maxSpinLimitScaled == 0 ? 0 : Math.Max(SpinLowerLimitScaled(), Math.Min(_dynamicSpinLimitScaled, SpinUpperLimitScaled()));
+ 

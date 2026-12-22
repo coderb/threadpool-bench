@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: threadpool-bench <threadpool-bench@example.invalid>
+Date: Tue, 22 Dec 2026 00:00:00 +0000
+Subject: [PATCH 8/8] Thread pool: the spin ceiling is 16 W while pool threads send
+ the signals
+
+---
+ .../System/Threading/LowLevelLifoSemaphore.cs | 25 +++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+index 262921d6522..866f881abe1 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+@@ -55,6 +55,12 @@ internal sealed partial class LowLevelLifoSemaphore
+         private const int MinSpinLimitScaled = MinSpinLimitUsec << UsecScaleShift;
+         private const int SpinLowerLimitWakeShift = 2;
+         private const int SpinUpperLimitWakeFactor = 4;
++        // The factor while pool threads send at least WorkerSignalShareThreshold of the signals. Work that pool threads queue
++        // tends to be followed by more, which a longer spin catches; work from outside at a steady gap may only cost CPU.
++        private const int SpinWorkerSignalUpperLimitWakeFactor = 16;
++        private const int WorkerSignalShareOne = 1024;
++        private const int WorkerSignalShareThreshold = WorkerSignalShareOne / 4;
++        private const int WorkerSignalShareAverageShift = 5;
+         private const int DynamicSpinLimitStepShift = 4;
+ 
+         // The first InitialSpins spins poll without reading the clock or yielding (~2.5-3.5 us, within MinSpinLimitUsec).
+@@ -82,6 +88,9 @@ internal sealed partial class LowLevelLifoSemaphore
+         private int _dynamicSpinLimitScaled = MinSpinLimitScaled;
+         private int _spinnerCap;
+ 
++        // Moving average of the share of signals sent by pool threads, WorkerSignalShareOne being all of them.
++        private int _workerSignalShare;
++
+         // When we need to block threads we use a linked list of per-thread blockers.
+         // When we need to wake a worker, we pop the topmost blocker and release it.
+         private sealed class LifoBlockerNode
+@@ -339,6 +348,7 @@ private bool WaitAsWaiter(int timeoutMs, long waitStartTimestamp, bool refusedBy
+ 
+         public void Signal()
+         {
++            RecordSender(ThreadPoolWorkQueueThreadLocals.threadLocals is not null);
+             // Increment signal count. This enables one-shot acquire.
+             Counts counts = _separated._counts.InterlockedIncrementSignalCount();
+             MaybeWakeWaiter(counts);
+@@ -596,15 +606,26 @@ private static int ToScaledUsec(long ticks) =>
+ 
+         // --- Spin duration control ---
+ 
++        private void RecordSender(bool isPoolThread)
++        {
++            int share = _workerSignalShare;
++            int step = ((isPoolThread ? WorkerSignalShareOne : 0) - share) / (1 << WorkerSignalShareAverageShift);
++            if (step != 0)
++            {
++                _workerSignalShare = share + step;
++            }
++        }
++
+         // Floor of the adaptive spin duration: max(MinSpinLimitUsec, W / 2^SpinLowerLimitWakeShift), capped at _maxSpinLimitScaled.
+         // Keeping the floor proportional to W prevents request-response workloads from collapsing into a sticky low-spin state
+         // when missed spins add wake latency to subsequent inter-arrival times.
+         private int SpinLowerLimitScaled() =>
+             Math.Min(_maxSpinLimitScaled, Math.Max(MinSpinLimitScaled, _wakeLatencyUsecScaled >> SpinLowerLimitWakeShift));
+ 
+-        // Cut-off of pointless spinning: SpinUpperLimitWakeFactor * W, capped at _maxSpinLimitScaled.
++        // Cut-off of pointless spinning: a multiple of W that depends on who sends the signals, capped at _maxSpinLimitScaled.
+         private int SpinUpperLimitScaled() =>
+-            Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled * SpinUpperLimitWakeFactor);
++            Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled *
++                (_workerSignalShare >= WorkerSignalShareThreshold ? SpinWorkerSignalUpperLimitWakeFactor : SpinUpperLimitWakeFactor));
+ 
+         // Active spin limit for a spin starting now, or 0 when spinning is disabled.
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+-- 
+2.53.0
+

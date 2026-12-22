@@ -1,7 +1,8 @@
 # threadpool-bench
 
-The benchmarks behind the measurements posted on https://github.com/dotnet/runtime/pull/138808, with the two builds
-that compare its spin ceiling at 4 and at 16 times the estimated wake latency ("change 3").
+The benchmarks behind the measurements posted on https://github.com/dotnet/runtime/pull/138808, with builds that
+compare its spin ceiling at 4 and at 16 times the estimated wake latency W ("change 3"), at 16 W only while pool
+threads send the signals, and with a trace of when work reaches the pool.
 
 ## What each load does
 
@@ -15,6 +16,10 @@ run.
 - `handoff`: no sockets. Each operation hands a `TaskCompletionSource` to a thread outside the pool, which completes
   it after a set delay. Each caller has its own delay; they are not synchronized. It measures what spinning through a
   gap costs.
+- `fork`: as `handoff`, but the continuation of each hand-off also queues an item that does nothing, so that pool
+  threads send about half of the semaphore's signals while the gap is still set from outside.
+- `chain`: each operation computes on its pool thread for the delay, then awaits `Task.Yield()`.
+- `relaywork`: each operation computes for the delay, and queues an item that computes for half of it.
 - The Redis-free repro of dotnet/runtime#135855, https://github.com/seredis/dotnet11-threadpool-repro, run by
   `scripts/redisfree.sh` on the builds here: callers share one connection, and one read loop completes every reply it
   finds in a read.
@@ -33,8 +38,13 @@ corelib/build.sh pr138808-18c3d46-ceil
 
 Each clones dotnet/runtime at v11.0.1, applies the patches in `corelib/<name>/`, rebuilds `System.Private.CoreLib` as
 IL, and makes a private dotnet root under `./work` (or `$TPBENCH_WORK`). `pr138808-18c3d46` is the pull request at
-18c3d46, carried to v11.0.1; its patch 1 is the pull request's work up to 2a9e0f44e72 as one commit. The other build
-adds change 3.
+18c3d46, carried to v11.0.1; its patch 1 is the pull request's work up to 2a9e0f44e72 as one commit. The others add
+one patch each:
+
+- `pr138808-18c3d46-ceil`: change 3, a ceiling of 16 W.
+- `pr138808-18c3d46-sender`: 16 W while a moving average says pool threads send at least a quarter of the signals,
+  and 4 W otherwise.
+- `pr138808-18c3d46-trace` and `pr138808-18c3d46-ceil-trace`: 4 W and 16 W with the trace below.
 
 ## Running
 
@@ -58,6 +68,28 @@ SERVER_CPUS=8-15 scripts/redisfree.sh work/repro out/redisfree.jsonl 3 \
     pr138808-18c3d46 pr138808-18c3d46-ceil -- \
     a:2-7:--callers,64,--work-us,5 one:2-7:--callers,1 hits:2-7:--callers,64,--work-us,1,--hit,0.78
 ```
+
+`variants/sender.txt` compares the three ceilings; the new loads run as `-s fork`, `-s chain` and `-s relaywork`,
+with `-d` the gap in microseconds.
+
+## Tracing
+
+The trace builds record, per thread, when work is queued from outside the pool and by pool threads, when the semaphore
+is signaled, and how each spin starts and ends. A startup hook stops the trace after a set time and writes it when the
+process exits:
+
+```
+dotnet build -c Release scripts/trace/hook
+mkdir -p traces/4w traces/16w
+./run.sh -r 3 -c "4 16 64" -w 2 -m 5 variants/trace.txt
+python3 scripts/trace/analyze.py traces/*/*.trace
+python3 scripts/trace/active.py traces 4w 16w
+```
+
+`analyze.py` reads the last 300 ms before the trace stopped: `d10` is the variance over the mean of arrivals per 10 us
+window (1 for a random stream), and `next50` how long after a spin ran out the next signal came. `active.py` gives the
+share of signals that pool threads sent, and what the other pool threads were doing while one spun. Tracing costs a
+few percent of throughput.
 
 The rows record the process's `DOTNET_*` environment variables, which can include local paths.
 

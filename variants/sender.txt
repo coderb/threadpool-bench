@@ -1,0 +1,6 @@
+# label  client-tfm  dotnet-root  settings
+# dotnet/runtime#138808 at 18c3d46 with a spin ceiling of 4 W, of 16 W only while pool threads send a quarter or more of
+# the semaphore's signals, and of 16 W, W being the estimated wake latency.
+4w      net11.0  pr138808-18c3d46
+sender  net11.0  pr138808-18c3d46-sender
+16w     net11.0  pr138808-18c3d46-ceil

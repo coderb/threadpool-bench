@@ -41,6 +41,12 @@ internal static class Program {
                 var handoff = new HandoffScenario(options.DelayUs, options.Concurrency);
                 (scenario, operation) = (handoff, handoff.RunOnceAsync);
                 break;
+            case "fork":
+            case "chain":
+            case "relaywork":
+                var sender = new PoolSenderScenarios(options.Scenario, options.DelayUs, options.Concurrency);
+                (scenario, operation) = (sender, options.Scenario == "fork" ? sender.ForkAsync : options.Scenario == "chain" ? sender.ChainAsync : sender.RelayWorkAsync);
+                break;
             default:
                 Console.Error.WriteLine("unknown scenario: " + options.Scenario);
                 return 2;
