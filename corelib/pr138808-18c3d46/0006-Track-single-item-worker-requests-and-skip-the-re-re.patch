@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vsadov <vsadov@microsoft.com>
+Date: Thu, 17 Dec 2026 17:46:32 -0800
+Subject: [PATCH 6/7] Track single-item worker requests and skip the re-request
+ when alone
+
+_hasOutstandingThreadRequest now has three states: no request, a request
+for a single item, and a request that may cover more than one item.
+Enqueuing moves it from none to single, waking a worker, and from single
+to multiple; once it is multiple, enqueuing returns without writing to
+the field. Moving items between queues and missed steals request a
+worker for multiple items.
+
+A worker still takes the request before dispatching. After a request for
+multiple items, it requests the next worker after its first dequeue, as
+before. After a request for a single item, it does so only if another
+worker is also processing. A worker that is alone is likely serving
+sparse or serial work that needs no second worker, so this removes the
+speculative wake when items are queued one at a time. A busy pool may be
+draining a burst or running items that block their threads (blocked
+workers still count as processing), so there the worker requests the
+next one as before. Skipping the next request after every single-item
+request cost 6-7% on TpBenchmark's sync:local cell, where items block
+their workers; with the check, the loss is under 2%.
+
+An earlier version left a multi-item request set while the worker looked
+for an item, and had the worker wake the next one itself when it found
+one. In a serial chain, where each item queues the next (Task.Yield and
+await loops), the chain's own enqueues set the request to multiple, so
+the worker running the chain woke another worker that then raced it for
+the chain's next item; on WSL these loops took 70-100% longer per item.
+
+This builds on "Complete SemaphoreSlim async waiters after releasing the
+lock". Without that change, a version without the busy check lost 7-34%
+on TpBenchmark's async global-queue cells (Windows and WSL).
+
+Measured together with the SemaphoreSlim change, against the branch
+without either, 8 rounds each:
+- WSL: PingPong async +190%, TpBenchmark async +103% to +109%, and CPU
+  per item of the sparse and phase tests -48% to -85%. SweepApps: 6
+  better, 1 worse, 5 tied of 12 tests; Task.Yield -0.5% and await
+  chain -8.6% per item.
+- Windows TpBenchmark (8 cells): 6 better, 1 worse, 1 tied.
+- ASP.NET lab, 5 cells (not the full matrix): no reproducible
+  regression; Cobalt multiple-queries +8.6%.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ .../PortableThreadPool.WorkerThread.cs        | 12 ++++--
+ .../System/Threading/PortableThreadPool.cs    | 40 +++++++++++++++----
+ .../System/Threading/ThreadPool.Browser.cs    |  2 +
+ .../src/System/Threading/ThreadPool.Unix.cs   |  5 +++
+ .../src/System/Threading/ThreadPool.Wasi.cs   |  4 ++
+ .../System/Threading/ThreadPool.Windows.cs    | 12 ++++++
+ .../System/Threading/ThreadPoolWorkQueue.cs   | 17 ++++----
+ 7 files changed, 74 insertions(+), 18 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.WorkerThread.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.WorkerThread.cs
+index d4dd8db9fdc..a51d6787029 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.WorkerThread.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.WorkerThread.cs
+@@ -187,12 +187,18 @@ private static bool WorkerDoWork(PortableThreadPool threadPoolInstance, int clai
+                     // We generally avoid spurious wakes by requesting one thread at a time. We nearly always should see a request.
+                     // However, we allow external wakes when thread goals change, which can result in "stolen" requests.
+                     // Therefore we check for request before clearing it and dispatching workitems.
+-                    if (threadPoolInstance._separated._hasOutstandingThreadRequest != 0 &&
+-                        Interlocked.Exchange(ref threadPoolInstance._separated._hasOutstandingThreadRequest, 0) != 0)
++                    int requestState;
++                    if (Volatile.Read(ref threadPoolInstance._separated._hasOutstandingThreadRequest) != RequestNone &&
++                        (requestState = Interlocked.Exchange(ref threadPoolInstance._separated._hasOutstandingThreadRequest, RequestNone)) != RequestNone)
+                     {
+                         // We took the request, now we must Dispatch some work items.
+                         threadPoolInstance.NotifyDispatchProgress(Environment.TickCount);
+-                        ThreadPoolWorkQueue.DispatchResult result = ThreadPoolWorkQueue.Dispatch();
++                        // After a single request, ask for the next worker only if another worker is also processing. Alone,
++                        // this worker is likely serving sparse or serial work that needs no second worker. Otherwise the work
++                        // may be a burst, or items may block their threads (blocked workers still count as processing).
++                        bool ensureNextWorker = requestState > RequestSingle ||
++                            threadPoolInstance._separated.counts.VolatileRead().NumProcessingWork > 1;
++                        ThreadPoolWorkQueue.DispatchResult result = ThreadPoolWorkQueue.Dispatch(ensureNextWorker);
+                         if (claimCapStep != 0)
+                         {
+                             s_semaphore.RecordClaimOutcome(claimCapStep, empty: result == ThreadPoolWorkQueue.DispatchResult.Spurious);
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs
+index 3cf172e592b..20cf586cbc6 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs
+@@ -104,12 +104,11 @@ private struct CacheLineSeparated
+             [FieldOffset(Internal.PaddingHelpers.CACHE_LINE_SIZE * 3 + sizeof(int) * 2)]
+             public safe int nextCompletedWorkRequestsTime;
+ 
+-            // This flag is used for communication between item enqueuing and workers that process the items.
+-            // There are two states of this flag:
+-            // 0: has no guarantees
+-            // 1: means a worker will check work queues and ensure that
+-            //    any work items inserted in work queue before setting the flag
+-            //    are picked up.
++            // This field is used for communication between item enqueuing and workers that process the items.
++            // There are three states:
++            // 0: no outstanding request
++            // 1: a single work item was queued; the worker taking it can skip requesting another worker after dequeuing it
++            // 2: multiple (or an unknown number of) work items may be queued; the worker must re-request after dequeuing one
+             //    Note: The state must be cleared by the worker thread _before_
+             //       checking. Otherwise there is a window between finding no work
+             //       and resetting the flag, when the flag is in a wrong state.
+@@ -510,11 +509,36 @@ internal void NotifyExternalWorkItemQueued()
+             }
+         }
+ 
++        private const int RequestNone = 0;
++        private const int RequestSingle = 1;
++        private const int RequestMultiple = 2;
++
+         internal void EnsureWorkerRequested()
+         {
+             // Only one worker is requested at a time to mitigate Thundering Herd problem.
+-            if (_separated._hasOutstandingThreadRequest == 0 &&
+-                Interlocked.Exchange(ref _separated._hasOutstandingThreadRequest, 1) == 0)
++            // Track 0 -> 1 -> 2 so Dispatch can skip requesting another worker when only one item was queued.
++            int current = Volatile.Read(ref _separated._hasOutstandingThreadRequest);
++            while (current < RequestMultiple)
++            {
++                int prev = Interlocked.CompareExchange(ref _separated._hasOutstandingThreadRequest, current + 1, current);
++                if (prev == current)
++                {
++                    if (current == RequestNone)
++                    {
++                        WorkerThread.MaybeAddWorkingWorker(this);
++                        GateThread.EnsureRunning(this);
++                    }
++                    return;
++                }
++
++                current = prev;
++            }
++        }
++
++        internal void EnsureMultipleWorkersRequested()
++        {
++            if (Volatile.Read(ref _separated._hasOutstandingThreadRequest) < RequestMultiple &&
++                Interlocked.Exchange(ref _separated._hasOutstandingThreadRequest, RequestMultiple) == RequestNone)
+             {
+                 WorkerThread.MaybeAddWorkingWorker(this);
+                 GateThread.EnsureRunning(this);
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.cs
+index 26204c5d122..8557d3fc38d 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.cs
+@@ -92,6 +92,8 @@ internal static unsafe void EnsureWorkerRequested()
+ #endif
+         }
+ 
++        internal static void EnsureMultipleWorkersRequested() => EnsureWorkerRequested();
++
+         internal static void NotifyExternalWorkItemQueued()
+         {
+         }
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs
+index a18e9f5f6db..4e6826759a0 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs
+@@ -83,6 +83,11 @@ internal static unsafe void EnsureWorkerRequested()
+             PortableThreadPool.ThreadPoolInstance.EnsureWorkerRequested();
+         }
+ 
++        internal static void EnsureMultipleWorkersRequested()
++        {
++            PortableThreadPool.ThreadPoolInstance.EnsureMultipleWorkersRequested();
++        }
++
+         internal static void ReportThreadStatus(bool isWorking)
+         {
+             PortableThreadPool.ThreadPoolInstance.ReportThreadStatus(isWorking);
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Wasi.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Wasi.cs
+index 337f8c62c32..9c06d618f77 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Wasi.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Wasi.cs
+@@ -81,6 +81,10 @@ internal static unsafe void EnsureWorkerRequested()
+         {
+         }
+ 
++        internal static void EnsureMultipleWorkersRequested()
++        {
++        }
++
+         internal static void NotifyExternalWorkItemQueued()
+         {
+         }
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Windows.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Windows.cs
+index 1e5773b4cc6..ca33600517c 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Windows.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Windows.cs
+@@ -193,6 +193,18 @@ internal static void EnsureWorkerRequested()
+             }
+         }
+ 
++        internal static void EnsureMultipleWorkersRequested()
++        {
++            if (ThreadPool.UseWindowsThreadPool)
++            {
++                WindowsThreadPool.EnsureWorkerRequested();
++            }
++            else
++            {
++                PortableThreadPool.ThreadPoolInstance.EnsureMultipleWorkersRequested();
++            }
++        }
++
+         internal static void ReportThreadStatus(bool isWorking)
+         {
+             Debug.Assert(!ThreadPool.UseWindowsThreadPool);
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
+index d1fbda3f5e9..68614c28e1a 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
+@@ -567,7 +567,7 @@ private void UnassignWorkItemQueue(ThreadPoolWorkQueueThreadLocals tl)
+ 
+             if (movedWorkItem)
+             {
+-                ThreadPool.EnsureWorkerRequested();
++                ThreadPool.EnsureMultipleWorkersRequested();
+             }
+ 
+             // unassigned state
+@@ -738,7 +738,7 @@ internal static void TransferAllLocalWorkItemsToHighPriorityGlobalQueue(ThreadPo
+ 
+             if (ensureWorkerRequest)
+             {
+-                ThreadPool.EnsureWorkerRequested();
++                ThreadPool.EnsureMultipleWorkersRequested();
+             }
+         }
+ 
+@@ -901,7 +901,7 @@ public enum DispatchResult
+         /// <summary>
+         /// Dispatches work items to this thread.
+         /// </summary>
+-        internal static DispatchResult Dispatch()
++        internal static DispatchResult Dispatch(bool ensureNextWorker = true)
+         {
+             ThreadPoolWorkQueue workQueue = ThreadPool.s_workQueue;
+             ThreadPoolWorkQueueThreadLocals tl = workQueue.GetOrCreateThreadLocals();
+@@ -925,7 +925,7 @@ internal static DispatchResult Dispatch()
+                 // We need to make sure someone will do another pass.
+                 if (missedSteal)
+                 {
+-                    ThreadPool.EnsureWorkerRequested();
++                    ThreadPool.EnsureMultipleWorkersRequested();
+                 }
+ 
+                 // The thread found no work.
+@@ -937,8 +937,11 @@ internal static DispatchResult Dispatch()
+             // We are going to process a workitem, which may take unknown time or even block.
+             // In a worst case the current workitem will indirectly depend on progress of other
+             // items and that would lead to a deadlock if no one else checks the queue.
+-            // We must ensure at least one more worker is coming if the queue is not empty.
+-            ThreadPool.EnsureWorkerRequested();
++            // We must ensure at least one more worker is coming if more items may remain in the queues.
++            if (ensureNextWorker || missedSteal)
++            {
++                ThreadPool.EnsureMultipleWorkersRequested();
++            }
+ 
+             //
+             // After this point, this method is no longer responsible for ensuring thread requests except for missed steals
+@@ -985,7 +988,7 @@ internal static DispatchResult Dispatch()
+                         //
+                         if (missedSteal)
+                         {
+-                            ThreadPool.EnsureWorkerRequested();
++                            ThreadPool.EnsureMultipleWorkersRequested();
+                         }
+ 
+                         return DispatchResult.Regular;
+-- 
+2.53.0
+

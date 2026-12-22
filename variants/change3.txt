@@ -1,0 +1,5 @@
+# label  client-tfm  dotnet-root  settings
+# dotnet/runtime#138808 at 18c3d46, without and with change 3, the spin's ceiling at 16 times the estimated wake
+# latency rather than 4.
+18c3d46        net11.0  pr138808-18c3d46
+18c3d46-ceil   net11.0  pr138808-18c3d46-ceil

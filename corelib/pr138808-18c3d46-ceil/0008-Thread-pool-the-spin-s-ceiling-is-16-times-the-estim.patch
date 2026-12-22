@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: threadpool-bench <threadpool-bench@example.invalid>
+Date: Mon, 07 Dec 2026 00:00:00 +0000
+Subject: [PATCH 8/8] Thread pool: the spin's ceiling is 16 times the estimated
+ wake latency rather than 4
+
+---
+ .../src/System/Threading/LowLevelLifoSemaphore.cs        | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+index 262921d6522..53cc86510f1 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+@@ -25,7 +25,7 @@ internal sealed partial class LowLevelLifoSemaphore
+         // 2. Spin duration controller (_dynamicSpinLimitScaled):
+         //    Adapts the per-spin deadline within [SpinLowerLimitScaled, SpinUpperLimitScaled], bounded above by both the
+         //    configured absolute ceiling (UnfairSemaphoreSpinLimit, default DefaultMaxSpinLimitUsec; 0 disables spinning) and
+-        //    SpinUpperLimitWakeFactor times the estimated wake latency (beyond which spinning costs more than parking and waking),
++        //    SpinUpperLimitWakeFactor times the estimated wake latency (see SpinUpperLimitWakeFactor),
+         //    and bounded below by max(MinSpinLimitUsec, W / 2^SpinLowerLimitWakeShift). Signal arrivals in the upper half of the
+         //    active spin limit up to the cut-off step the estimate up by a fraction of the wake latency they would save; arrivals
+         //    at or past the cut-off step it down by the same fraction of the wasted spin (see RecordSpinArrival). The first
+@@ -54,7 +54,12 @@ internal sealed partial class LowLevelLifoSemaphore
+         private const int MinSpinLimitUsec = 4;
+         private const int MinSpinLimitScaled = MinSpinLimitUsec << UsecScaleShift;
+         private const int SpinLowerLimitWakeShift = 2;
+-        private const int SpinUpperLimitWakeFactor = 4;
++        // The spin's ceiling as a multiple of the estimated wake latency W. W measures only the woken thread's delay;
++        // parking also costs the waking thread its wake call, and both threads a context switch and a cold cache, so
++        // spinning pays until well past W. On request-response loads a ceiling of a few W ends spins just before the next
++        // arrival and leaves the workers parking on every request, while 16 W catches those arrivals and still parks
++        // before gaps of 50 us or more.
++        private const int SpinUpperLimitWakeFactor = 16;
+         private const int DynamicSpinLimitStepShift = 4;
+ 
+         // The first InitialSpins spins poll without reading the clock or yielding (~2.5-3.5 us, within MinSpinLimitUsec).
+-- 
+2.53.0
+

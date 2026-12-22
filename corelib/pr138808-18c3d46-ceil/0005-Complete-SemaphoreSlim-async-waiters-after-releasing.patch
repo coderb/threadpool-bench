@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vsadov <vsadov@microsoft.com>
+Date: Sat, 19 Dec 2026 09:00:02 -0800
+Subject: [PATCH 5/8] Complete SemaphoreSlim async waiters after releasing the
+ lock
+
+ReleaseCore completed the async waiters it released while holding the
+semaphore's lock. Completing a waiter queues its continuation, and that
+enqueue may wake a thread pool worker, so the releasing thread could make
+the wake system call while every other thread that needs the semaphore
+waited for its lock. Under WSL these wakes were traced as 50-65 us
+stalls.
+
+ReleaseCore still removes the released waiters from the list under the
+lock, but now completes them after leaving it. A removed waiter can no
+longer be canceled or time out, so only the releasing thread completes
+it; WaitUntilCountOrTimeoutAsync already handles a waiter that was
+removed but not yet completed. This also moves a captured
+SynchronizationContext.Post or TaskScheduler.QueueTask, which
+TrySetResult calls synchronously, out of the lock.
+
+Until they are completed, the released waiters stay chained, in release
+order, through their Next fields, so releasing several waiters allocates
+nothing. A released waiter's timeout or cancellation can still fire in
+that window; WaitUntilCountOrTimeoutAsync then calls RemoveAsyncWaiter,
+which cleared Next and Prev even on a waiter that was no longer in the
+list. That would cut the chain, and the waiters after it would never be
+completed, losing their permits. RemoveAsyncWaiter now leaves a waiter
+that is not in the list unchanged, and a new test cancels a released
+waiter before Release has completed it and the waiter after it.
+
+The check also matters after Dispose, which drops the list without
+unlinking its waiters. A former head that then times out or is canceled
+still never completes, but no longer detaches the next waiter, which
+therefore can still time out or be canceled.
+
+Measured on its own, against the branch without it, 8 rounds each, with
+an earlier version that kept the released waiters in a List (releasing
+a single waiter does the same work in both):
+- WSL: PingPong async +170%; TpBenchmark async +115% on the local queue
+  and +127% on the global queue.
+- Windows TpBenchmark (8 cells): 4 better, 2 worse, 2 tied; in a second
+  run, 6 better and 2 worse.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ .../src/System/Threading/SemaphoreSlim.cs     | 38 ++++++++++++++++---
+ 1 file changed, 32 insertions(+), 6 deletions(-)
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/SemaphoreSlim.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/SemaphoreSlim.cs
+index 6fe4227c751..f18c03a1674 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/SemaphoreSlim.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/SemaphoreSlim.cs
+@@ -743,7 +743,12 @@ private bool RemoveAsyncWaiter(TaskNode task)
+             Debug.Assert(Monitor.IsEntered(m_lockObjAndDisposed), "Requires the lock be held");
+ 
+             // Is the task in the list?  To be in the list, either it's the head or it has a predecessor that's in the list.
+-            bool wasInList = m_asyncHead == task || task.Prev is not null;
++            // A task that is not in the list is left alone: a released waiter's Next may still chain the waiters that
++            // ReleaseCore completes after leaving the lock.
++            if (m_asyncHead != task && task.Prev is null)
++            {
++                return false;
++            }
+ 
+             // Remove it from the linked list
+             task.Next?.Prev = task.Prev;
+@@ -754,9 +759,7 @@ private bool RemoveAsyncWaiter(TaskNode task)
+ 
+             // Make sure not to leak
+             task.Next = task.Prev = null;
+-
+-            // Return whether the task was in the list
+-            return wasInList;
++            return true;
+         }
+ 
+         /// <summary>Performs the asynchronous wait.</summary>
+@@ -839,6 +842,7 @@ public int Release(int releaseCount)
+                     nameof(releaseCount), releaseCount, SR.SemaphoreSlim_Release_CountWrong);
+             }
+             int returnCount;
++            TaskNode? asyncWaitersToRelease = null;
+ 
+             lock (m_lockObjAndDisposed)
+             {
+@@ -888,15 +892,27 @@ public int Release(int releaseCount)
+                 {
+                     Debug.Assert(m_asyncTail is not null, "tail should not be null if head isn't null");
+                     int maxAsyncToRelease = currentCount - waitCount;
++                    TaskNode? lastAsyncWaiterToRelease = null;
+                     while (maxAsyncToRelease > 0 && m_asyncHead is not null)
+                     {
+                         --currentCount;
+                         --maxAsyncToRelease;
+ 
+-                        // Get the next async waiter to release and queue it to be completed
++                        // Get the next async waiter to release. It is completed after the lock is released,
++                        // because completing it queues its continuation, which may wake a thread pool worker.
++                        // Until then the released waiters stay chained, in order, through their Next fields.
+                         TaskNode waiterTask = m_asyncHead;
+                         RemoveAsyncWaiter(waiterTask); // ensures waiterTask.Next/Prev are null
+-                        waiterTask.TrySetResult(result: true);
++                        if (lastAsyncWaiterToRelease is null)
++                        {
++                            asyncWaitersToRelease = waiterTask;
++                        }
++                        else
++                        {
++                            lastAsyncWaiterToRelease.Next = waiterTask;
++                        }
++
++                        lastAsyncWaiterToRelease = waiterTask;
+                     }
+                 }
+                 m_currentCount = currentCount;
+@@ -908,6 +924,16 @@ public int Release(int releaseCount)
+                 }
+             }
+ 
++            // A waiter that was removed from the list can no longer be canceled or timed out,
++            // so only this thread completes it.
++            while (asyncWaitersToRelease is not null)
++            {
++                TaskNode waiterTask = asyncWaitersToRelease;
++                asyncWaitersToRelease = waiterTask.Next;
++                waiterTask.Next = null;
++                waiterTask.TrySetResult(result: true);
++            }
++
+             // And return the count
+             return returnCount;
+         }
+-- 
+2.53.0
+

@@ -1,0 +1,9 @@
+# label  client-tfm  dotnet-root  settings
+# A dotnet root of "-" is the dotnet on PATH; any other is a directory under $TPBENCH_ROOTS (default: ./roots).
+# Settings are environment variables, NAME=value, for that variant only; {repo} in a value is this repo's path, as
+# DOTNET_STARTUP_HOOKS needs a full path.
+net10            net10.0  -
+net11            net11.0  -
+net11-spurious0  net11.0  -  DOTNET_ThreadPool_SpuriousDispatchNoSpinThreshold=0
+net10-inline     net10.0  -  DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1
+net11-inline     net11.0  -  DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1

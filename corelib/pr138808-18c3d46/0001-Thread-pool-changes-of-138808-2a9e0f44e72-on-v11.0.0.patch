@@ -1,0 +1,1134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: threadpool-bench <threadpool-bench@example.invalid>
+Date: Mon, 07 Dec 2026 00:00:00 +0000
+Subject: [PATCH 1/2] Thread pool changes of #138808 (2a9e0f44e72) on v11.0.0
+
+---
+ .../System.Private.CoreLib.Shared.projitems   |   1 +
+ .../LowLevelLifoSemaphore.MultiThreading.cs   | 124 +++++++
+ .../System/Threading/LowLevelLifoSemaphore.cs | 348 +++++++++++++++---
+ .../PortableThreadPool.WorkerThread.cs        |  83 ++++-
+ .../System/Threading/PortableThreadPool.cs    |  26 ++
+ .../System/Threading/ThreadPool.Browser.cs    |   4 +
+ .../src/System/Threading/ThreadPool.Unix.cs   |   9 +-
+ .../src/System/Threading/ThreadPool.Wasi.cs   |   4 +
+ .../System/Threading/ThreadPool.Windows.cs    |   9 +
+ .../System/Threading/ThreadPoolWorkQueue.cs   |  62 +++-
+ 10 files changed, 584 insertions(+), 86 deletions(-)
+ create mode 100644 src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+
+diff --git a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
+index 3a09bcb0146..22a10a525f7 100644
+--- a/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
++++ b/src/libraries/System.Private.CoreLib/src/System.Private.CoreLib.Shared.projitems
+@@ -2932,6 +2932,7 @@
+     <Compile Include="$(MSBuildThisFileDirectory)System\Threading\PortableThreadPool.Unix.cs" Condition="'$(TargetsWindows)' != 'true' and '$(TargetsBrowser)' != 'true'" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Threading\PortableThreadPool.Windows.cs" Condition="'$(TargetsWindows)' == 'true'" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Threading\LowLevelLifoSemaphore.cs" />
++    <Compile Include="$(MSBuildThisFileDirectory)System\Threading\LowLevelLifoSemaphore.MultiThreading.cs" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Threading\PreAllocatedOverlapped.Portable.cs" Condition="'$(TargetsWindows)' == 'true'" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Threading\PreAllocatedOverlapped.Windows.cs" Condition="'$(TargetsWindows)' == 'true'" />
+     <Compile Include="$(MSBuildThisFileDirectory)System\Threading\RegisteredWaitHandle.Windows.cs" Condition="'$(TargetsWindows)' == 'true'" />
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+new file mode 100644
+index 00000000000..1106c22b08a
+--- /dev/null
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.MultiThreading.cs
+@@ -0,0 +1,124 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Diagnostics;
++using System.Runtime.CompilerServices;
++
++namespace System.Threading;
++
++internal sealed partial class LowLevelLifoSemaphore
++{
++    private bool WaitSlow(int timeoutMs, out int claimCapStep)
++    {
++        RuntimeFeature.ThrowIfBlockingIsNotSupported(timeoutMs);
++        claimCapStep = 0;
++
++        int spinLimitScaled = Environment.IsSingleProcessor ? 0 : SpinLimitScaled();
++        if (spinLimitScaled > 0)
++        {
++            // Count the thread as a spinner so signals it can claim do not wake a parked waiter. If registration exceeds the
++            // spinner cap, skip spinning and record the refusal timestamp so the subsequent park serves as a cap trial.
++            Counts registeredCounts = _separated._counts.InterlockedIncrementSpinnerCount();
++            bool refusedByCap = IsBeyondSpinnerCap(registeredCounts);
++            long waitStartTick = Stopwatch.GetTimestamp();
++
++            if (!refusedByCap)
++            {
++                long spinLimitTicks = ScaledUsecToTicks(spinLimitScaled);
++
++                // Spin-wait without reading the clock or yielding for InitialSpinIterations, then yield and check the deadline
++                // on each subsequent iteration.
++                uint iteration = 0;
++                while (true)
++                {
++                    Backoff.Exponential(iteration++);
++
++                    Counts counts = _separated._counts;
++                    if (counts.SignalCount != 0)
++                    {
++                        Counts newCounts = counts;
++                        newCounts.DecrementSignalCount();
++                        newCounts.DecrementSpinnerCount();
++                        Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
++                        if (countsBeforeUpdate == counts)
++                        {
++                            claimCapStep = RecordSpinClaim(waitStartTick, spinLimitScaled);
++                            return true;
++                        }
++                    }
++
++                    if (iteration > InitialSpinIterations)
++                    {
++                        if (Stopwatch.GetTimestamp() - waitStartTick >= spinLimitTicks)
++                        {
++                            break;
++                        }
++
++                        Thread.UninterruptibleSleep0();
++                    }
++                }
++            }
++
++            // Atomically unregister as a spinner and either claim a signal that arrived since the last check or register as a
++            // waiter, ensuring no signal counted against this spinner is left without a wake.
++            uint collisionCount = 0;
++            while (true)
++            {
++                Counts counts = _separated._counts;
++                Counts newCounts = counts;
++                newCounts.DecrementSpinnerCount();
++                if (counts.SignalCount != 0)
++                {
++                    newCounts.DecrementSignalCount();
++                }
++                else if (timeoutMs != 0)
++                {
++                    newCounts.IncrementWaiterCount();
++                }
++
++                Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
++                if (countsBeforeUpdate == counts)
++                {
++                    if (counts.SignalCount != 0)
++                    {
++                        if (!refusedByCap)
++                        {
++                            claimCapStep = RecordSpinClaim(waitStartTick, spinLimitScaled);
++                        }
++
++                        return true;
++                    }
++
++                    if (!refusedByCap)
++                    {
++                        RecordSpinRunOut(spinLimitScaled);
++                    }
++
++                    if (timeoutMs == 0)
++                    {
++                        return false;
++                    }
++
++                    return WaitAsWaiter(timeoutMs, waitStartTick, refusedByCap, out claimCapStep);
++                }
++
++                Backoff.Exponential(collisionCount++);
++            }
++        }
++
++        return WaitNoSpin(timeoutMs);
++    }
++
++    private int RecordSpinClaim(long spinStartTick, int spinLimitScaled)
++    {
++        long arrivalTicks = Stopwatch.GetTimestamp() - spinStartTick;
++        RecordSpinArrival(arrivalTicks);
++
++        // Cap the charged spin time at spinLimitScaled so off-CPU preemption time is not counted as wasted spinning.
++        return WastedSpinCapStep(Math.Max(1, Math.Min(ToScaledUsec(arrivalTicks), spinLimitScaled)));
++    }
++
++    // Converts scaled microseconds to a Stopwatch interval.
++    private static long ScaledUsecToTicks(int scaled) =>
++        Stopwatch.Frequency * scaled / (1_000_000L << UsecScaleShift);
++}
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+index 446be68c4d1..c00c4825201 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/LowLevelLifoSemaphore.cs
+@@ -15,22 +15,72 @@ namespace System.Threading
+     /// </summary>
+     internal sealed partial class LowLevelLifoSemaphore
+     {
+-        // The spin count is chosen to be in the range of typical thread wake latency and some additional overhead,
+-        // all assuming a single spin is calibrated to around 35 nanoseconds.
+-        // The thread wake latency commonly measures at ~10 microseconds (year 2026) and is unlikely to drastically change.
+-        // But since the wakes are LIFO, the spin needs to survive additional overhead (we will need to take a lock, unlink the thread).
+-        // So we limit the spin to about 35 microseconds.
+-        private const int DefaultSemaphoreSpinCountLimit = 1024;
++        // Spinning before parking is governed by three decoupled components:
++        //
++        // 1. Wake latency estimator (_wakeLatencyUsecScaled):
++        //    Tracks an exponential moving average of the time from issuing an OS wake to the woken thread resuming execution
++        //    (see RecordWakeLatency). Individual samples are clipped at MaxWakeLatencySampleUsec so scheduler preemptions or
++        //    run-queue saturation do not distort the estimate of idle-core wake latency, independent of UnfairSemaphoreSpinLimit.
++        //
++        // 2. Spin duration controller (_dynamicSpinLimitScaled):
++        //    Adapts the per-spin deadline within [SpinLowerLimitScaled, SpinUpperLimitScaled], bounded above by both the
++        //    configured absolute ceiling (UnfairSemaphoreSpinLimit, default DefaultMaxSpinLimitUsec; 0 disables spinning) and
++        //    SpinUpperLimitWakeFactor times the estimated wake latency (beyond which spinning costs more than parking and waking),
++        //    and bounded below by max(MinSpinLimitUsec, W / 2^SpinLowerLimitWakeShift). Signal arrivals in the upper half of the
++        //    active spin limit up to the cut-off step the estimate up by a fraction of the wake latency they would save; arrivals
++        //    at or past the cut-off step it down by the same fraction of the wasted spin (see RecordSpinArrival). The first
++        //    InitialSpinIterations iterations do not read the clock or yield; subsequent iterations yield and check the deadline.
++        //
++        // 3. Concurrent spinner cap (_spinnerCap):
++        //    Limits how many threads spin simultaneously; threads registering beyond the cap immediately transition to parking
++        //    without spinning. A refused thread acts as a trial for raising the cap: if an uncapped wake arrives before the
++        //    current spin limit and its first dispatch finds work, the cap steps up by one spinner less the spin cost that catch
++        //    would have incurred (see TrialCapStep). Conversely, a spin that times out or claims a signal whose dispatch finds
++        //    no work steps the cap down by the wasted spin shared across the cap (see WastedSpinCapStep and RecordClaimOutcome).
++        //
++        // Times are represented in scaled microseconds (microseconds << UsecScaleShift) to preserve fractional steps.
++        private const int UsecScaleShift = 3;
++
++        // Wake latency estimator constants.
++        private const int DefaultInitialWakeLatencyUsec = 35;
++        private const int MaxWakeLatencySampleUsec = 64;
++        private const int MaxWakeLatencySampleScaled = MaxWakeLatencySampleUsec << UsecScaleShift;
++        private const int WakeLatencyAverageShift = 3;
++
++        // Spin duration controller constants.
++        private const int DefaultMaxSpinLimitUsec = 250;
++        private const int MinSpinLimitUsec = 4;
++        private const int MinSpinLimitScaled = MinSpinLimitUsec << UsecScaleShift;
++        private const int SpinLowerLimitWakeShift = 2;
++        private const int SpinUpperLimitWakeFactor = 4;
++        private const int DynamicSpinLimitStepShift = 4;
++
++        // The first iterations of a spin busy-wait without reading the clock or yielding: with exponential backoff,
++        // 6 iterations spin-wait 63-120 units (~2-5 us, matching MinSpinLimitUsec) to catch in-flight hand-offs.
++        private const int InitialSpinIterations = 6;
++
++        // Spinner cap constants (fixed-point with SpinnerCapOne representing 1.0 spinner; 1/2^SpinnerCapStepShift spinner per W).
++        private const int SpinnerCapShift = 16;
++        private const int SpinnerCapOne = 1 << SpinnerCapShift;
++        private const int SpinnerCapStepShift = 4;
++
+         // The cooldown roughly serves as detection that the thread did not spend time being blocked.
+         // If it woke in under 4 microseconds, it was likely a fast/trivial wake without blocking.
+         private const int DefaultWakeCooldown = 4;
+ 
+         private CacheLineSeparatedCounts _separated;
+ 
+-        private readonly short _maxSpinCount;
++        // The absolute spin ceiling (UnfairSemaphoreSpinLimit) in scaled microseconds, at least 0.
++        private readonly int _maxSpinLimitScaled;
+         private readonly short _threadWakeCooldownUsec;
+         private readonly Action _onWait;
+ 
++        // Moving average of wake latency, adaptive spin duration, and fixed-point spinner cap (at least SpinnerCapOne).
++        // Updated without locking; benign races only make an estimate slightly stale.
++        private int _wakeLatencyUsecScaled;
++        private int _dynamicSpinLimitScaled = MinSpinLimitScaled;
++        private int _spinnerCap;
++
+         // When we need to block threads we use a linked list of per-thread blockers.
+         // When we need to wake a worker, we pop the topmost blocker and release it.
+         private sealed class LifoBlockerNode
+@@ -38,6 +88,22 @@ private sealed class LifoBlockerNode
+             internal LifoBlockerNode? _next;
+             internal LowLevelThreadBlocker _blocker = new LowLevelThreadBlocker();
+ 
++            // Timestamp when WakeOneCore issued the wake for this node, or 0 if none.
++            internal long _wakeIssuedTimestamp;
++
++            // Timestamp when the preceding spin started or when the spinner cap refused spinning, or 0 if neither preceded parking.
++            internal long _waitStartTimestamp;
++
++            // True when _waitStartTimestamp records a spinner-cap refusal rather than a completed spin.
++            internal bool _refusedByCap;
++
++            // True if another waiter was pushed above this node before it was woken; LIFO wakes mean earlier signals went to the
++            // newer waiter, so this node's wake time does not bound when the first signal arrived.
++            internal bool _covered;
++
++            // Positive spinner-cap trial step computed on wake for an uncovered cap refusal, or 0.
++            internal int _capStep;
++
+             ~LifoBlockerNode()
+             {
+                 _blocker.Dispose();
+@@ -70,20 +136,26 @@ public LowLevelLifoSemaphore(Action onWait)
+             _separated = default;
+             _onWait = onWait;
+ 
+-            _maxSpinCount = AppContextConfigHelper.GetInt16ComPlusOrDotNetConfig(
++            short maxSpinLimitUsec = AppContextConfigHelper.GetInt16ComPlusOrDotNetConfig(
+                 "System.Threading.ThreadPool.UnfairSemaphoreSpinLimit",
+                 "ThreadPool_UnfairSemaphoreSpinLimit",
+-                DefaultSemaphoreSpinCountLimit,
++                DefaultMaxSpinLimitUsec,
+                 false);
++            _maxSpinLimitScaled = Math.Max(0, (int)maxSpinLimitUsec) << UsecScaleShift;
++
++            _wakeLatencyUsecScaled = DefaultInitialWakeLatencyUsec << UsecScaleShift;
+ 
+             _threadWakeCooldownUsec = AppContextConfigHelper.GetInt16ComPlusOrDotNetConfig(
+                 "System.Threading.ThreadPool.UnfairSemaphoreWakeCooldown",
+                 "ThreadPool_UnfairSemaphoreWakeCooldown",
+                 DefaultWakeCooldown,
+                 false);
++
++            // The spinner cap starts at one spinner; the trials of the threads that it refuses raise it to what spinning is worth.
++            _spinnerCap = SpinnerCapOne;
+         }
+ 
+-        public bool Wait(int timeoutMs)
++        public bool Wait(int timeoutMs, out int claimCapStep)
+         {
+             Debug.Assert(timeoutMs >= -1);
+ 
+@@ -97,45 +169,20 @@ public bool Wait(int timeoutMs)
+                 if (countsBeforeUpdate == counts)
+                 {
+                     // we've consumed a signal
++                    claimCapStep = 0;
+                     return true;
+                 }
+             }
+ 
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+-
+-            return WaitSlow(timeoutMs);
+-        }
+-
+-        private bool WaitSlow(int timeoutMs)
+-        {
+-            int spinsRemaining = Environment.IsSingleProcessor ? 0 : _maxSpinCount;
+-
+-            uint iteration = 0;
+-            while (spinsRemaining > 0)
+-            {
+-                spinsRemaining -= Backoff.Exponential(iteration++);
+-
+-                Counts counts = _separated._counts;
+-                if (counts.SignalCount != 0)
+-                {
+-                    Counts newCounts = counts;
+-                    newCounts.DecrementSignalCount();
+-                    Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
+-                    if (countsBeforeUpdate == counts)
+-                    {
+-                        // we've consumed a signal
+-                        return true;
+-                    }
+-                }
+-            }
+-
+-            return WaitNoSpin(timeoutMs);
++            return WaitSlow(timeoutMs, out claimCapStep);
+         }
+ 
+         public bool WaitNoSpin(int timeoutMs)
+         {
+             if (timeoutMs == 0)
++            {
+                 return false;
++            }
+ 
+             Counts counts = _separated._counts.InterlockedIncrementWaiterCount();
+ 
+@@ -146,7 +193,7 @@ public bool WaitNoSpin(int timeoutMs)
+             // caller wants to park the thread.
+             MaybeWakeWaiter(counts);
+ 
+-            return WaitAsWaiter(timeoutMs);
++            return WaitAsWaiter(timeoutMs, waitStartTimestamp: 0, refusedByCap: false, out _);
+         }
+ 
+         // If we have signals and have waiters, we need to make sure at least one is waking.
+@@ -156,9 +203,13 @@ public bool WaitNoSpin(int timeoutMs)
+         // It is generally unusual to have > 1 signal. That only happens when the count of desired workers had a forced change.
+         // In any case, we would prefer that extra signals be consumed by active workers, but must guarantee that signals
+         // are consumed eventually thus we release waiters one by one.
++        //
++        // A spinning thread claims a signal within a few microseconds, so a waiter is woken only for the signals beyond one per
++        // spinner. A spinner that stops spinning claims a signal or becomes a waiter in the same update, so the signals it was
++        // counted for are not left without a wake.
+         private static bool HasWaitersToWake(Counts counts) =>
+             counts.CountOfWaitersSignaledToWake == 0 &&
+-            counts.SignalCount > 0 &&
++            counts.SignalCount > counts.SpinnerCount &&
+             counts.WaiterCount > 0;
+ 
+         private void MaybeWakeWaiter(Counts counts)
+@@ -195,12 +246,12 @@ private void MaybeWakeWaiterSlow(Counts counts)
+ 
+                 // CAS collision, but still have waiters to wake, try again.
+                 Backoff.Exponential(collisionCount++);
+-                counts = _separated._counts;
++                counts = _separated._counts.ReadAtomic();
+             }
+             while (HasWaitersToWake(counts));
+         }
+ 
+-        private bool WaitAsWaiter(int timeoutMs)
++        private bool WaitAsWaiter(int timeoutMs, long waitStartTimestamp, bool refusedByCap, out int claimCapStep)
+         {
+             Debug.Assert(timeoutMs > 0 || timeoutMs == -1);
+ 
+@@ -214,13 +265,17 @@ private bool WaitAsWaiter(int timeoutMs)
+                 // workers that have not been woken for very long time.
+                 // We do not need to reduce the timeout after spurious wakes as that will only result
+                 // in workers that are woken spuriously to eventually exit and be replaced by new workers.
+-                if (!Block(timeoutMs))
++                if (!Block(timeoutMs, waitStartTimestamp, refusedByCap, out claimCapStep))
+                 {
+                     // Unregister the waiter, but do not decrement wake count, the thread did not observe a wake.
+                     _separated._counts.InterlockedDecrementWaiterCount();
+                     return false;
+                 }
+ 
++                // A re-park after a spurious wake no longer directly follows the initial spin or cap refusal.
++                waitStartTimestamp = 0;
++                refusedByCap = false;
++
+                 // The thread could not obtain work for quite a while. We will require a 4 usec
+                 // cooldown before reintroducing the thread. The sleep/wake transition typically
+                 // takes care of the wait, but the blocker has fast wake paths and the underlying
+@@ -271,6 +326,7 @@ private bool WaitAsWaiter(int timeoutMs)
+                         // We've consumed a wake, but there was no signal.
+                         // The semaphore is unfair and spurious/stolen wakes can happen.
+                         // We will have to wait again.
++                        claimCapStep = 0;
+                         break;
+                     }
+ 
+@@ -287,12 +343,13 @@ public void Signal()
+             MaybeWakeWaiter(counts);
+         }
+ 
+-        private bool Block(int timeoutMs)
++        private bool Block(int timeoutMs, long waitStartTimestamp, bool refusedByCap, out int claimCapStep)
+         {
+             Debug.Assert(timeoutMs >= -1);
++            claimCapStep = 0;
+ 
+             LifoBlockerNode? blockerNode = t_blockerNode;
+-            if (blockerNode == null)
++            if (blockerNode is null)
+             {
+                 try
+                 {
+@@ -309,13 +366,22 @@ private bool Block(int timeoutMs)
+             _blockerStackLock.Acquire();
+             if (_racingUnblocks != 0)
+             {
+-                Debug.Assert(_blockerStack == null);
++                Debug.Assert(_blockerStack is null);
+                 Debug.Assert(_racingUnblocks > 0);
+                 _racingUnblocks--;
+                 blockerNode = null;
+             }
+             else
+             {
++                // Published under _blockerStackLock for the thread that pops this node in WakeOneCore.
++                blockerNode._waitStartTimestamp = waitStartTimestamp;
++                blockerNode._refusedByCap = refusedByCap;
++                blockerNode._covered = false;
++                if (_blockerStack is not null)
++                {
++                    _blockerStack._covered = true;
++                }
++
+                 blockerNode._next = _blockerStack;
+                 _blockerStack = blockerNode;
+             }
+@@ -326,7 +392,7 @@ private bool Block(int timeoutMs)
+             if (_pendingWake > 0)
+                 WakeOneCore();
+ 
+-            if (blockerNode != null)
++            if (blockerNode is not null)
+             {
+ #if TARGET_WINDOWS
+                 // Disable the priority boost that Windows would normally apply
+@@ -354,6 +420,11 @@ private bool Block(int timeoutMs)
+                         // just so we do not keep coming here again.
+                         timeoutMs = 10;
+                     }
++
++                    RecordWakeLatency(blockerNode);
++
++                    claimCapStep = blockerNode._capStep;
++                    blockerNode._capStep = 0;
+                 }
+                 finally
+                 {
+@@ -414,7 +485,7 @@ private void WakeOneCore()
+                 _pendingWake--;
+ 
+                 LifoBlockerNode? top = _blockerStack;
+-                if (top != null)
++                if (top is not null)
+                 {
+                     _blockerStack = top._next;
+                     top._next = null;
+@@ -431,9 +502,30 @@ private void WakeOneCore()
+                 Debug.Assert(_pendingWake == 0);
+                 _blockerStackLock.Release();
+ 
+-                if (top != null)
++                if (top is not null)
+                 {
+-                    top._blocker.WakeOne();
++                    if (_maxSpinLimitScaled == 0)
++                    {
++                        top._blocker.WakeOne();
++                    }
++                    else
++                    {
++                        // Read pre-park fields and publish wake metadata before releasing the blocker, as the woken thread
++                        // may immediately reuse the node for a subsequent park.
++                        long now = Stopwatch.GetTimestamp();
++                        long waitStart = top._waitStartTimestamp;
++                        bool refusedByCap = top._refusedByCap;
++                        bool covered = top._covered;
++
++                        top._capStep = waitStart != 0 && refusedByCap && !covered ? TrialCapStep(now - waitStart) : 0;
++                        top._wakeIssuedTimestamp = now;
++                        top._blocker.WakeOne();
++
++                        if (waitStart != 0 && !refusedByCap)
++                        {
++                            RecordSpinArrival(now - waitStart, covered);
++                        }
++                    }
+                 }
+ 
+                 return;
+@@ -455,7 +547,7 @@ private bool TryRemove(LifoBlockerNode node)
+             }
+             else
+             {
+-                while (current != null)
++                while (current is not null)
+                 {
+                     if (current._next == node)
+                     {
+@@ -478,11 +570,137 @@ private bool TryRemove(LifoBlockerNode node)
+             return removed;
+         }
+ 
++        // --- Wake latency estimation ---
++
++        // Updates the moving average of wake latency when a thread returns from an OS wake. Samples are clipped at
++        // MaxWakeLatencySampleScaled so scheduler preemptions do not skew the estimate of idle-core wake cost.
++        private void RecordWakeLatency(LifoBlockerNode node)
++        {
++            long issued = node._wakeIssuedTimestamp;
++            if (issued == 0)
++            {
++                return;
++            }
++
++            node._wakeIssuedTimestamp = 0;
++
++            int sampleScaled = Math.Min(ToScaledUsec(Stopwatch.GetTimestamp() - issued), MaxWakeLatencySampleScaled);
++            int scaled = _wakeLatencyUsecScaled;
++            _wakeLatencyUsecScaled = scaled - (scaled >> WakeLatencyAverageShift) + (sampleScaled >> WakeLatencyAverageShift);
++        }
++
++        // Converts a Stopwatch interval to scaled microseconds, clamping at one second to prevent 64-bit multiplication overflow.
++        private static int ToScaledUsec(long ticks) =>
++            (int)(Math.Clamp(ticks, 0, Stopwatch.Frequency) * (1_000_000L << UsecScaleShift) / Stopwatch.Frequency);
++
++        // --- Spin duration control ---
++
++        // Floor of the adaptive spin duration: max(MinSpinLimitUsec, W / 2^SpinLowerLimitWakeShift), capped at _maxSpinLimitScaled.
++        // Keeping the floor proportional to W prevents request-response workloads from collapsing into a sticky low-spin state
++        // when missed spins add wake latency to subsequent inter-arrival times.
++        private int SpinLowerLimitScaled() =>
++            Math.Min(_maxSpinLimitScaled, Math.Max(MinSpinLimitScaled, _wakeLatencyUsecScaled >> SpinLowerLimitWakeShift));
++
++        // Cut-off of pointless spinning: SpinUpperLimitWakeFactor * W, capped at _maxSpinLimitScaled.
++        private int SpinUpperLimitScaled() =>
++            Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled * SpinUpperLimitWakeFactor);
++
++        // Active spin limit for a spin starting now, or 0 when spinning is disabled.
++        private int SpinLimitScaled() =>
++            _maxSpinLimitScaled == 0 ? 0 : Math.Max(SpinLowerLimitScaled(), Math.Min(_dynamicSpinLimitScaled, SpinUpperLimitScaled()));
++
++        // Updates _dynamicSpinLimitScaled from the time between spin start and signal arrival (claim time for a successful spin,
++        // or wake-issue time for a spin that timed out and parked). Arrivals in (limit / 2, upper) step up by W / 16; arrivals
++        // at or past upper step down by limit / 16 unless the parked node was covered by a newer LIFO waiter (which consumed any
++        // intermediate signals, so this node's wake time does not bound when the first signal arrived).
++        private void RecordSpinArrival(long arrivalTicks, bool covered = false)
++        {
++            int arrival = ToScaledUsec(arrivalTicks);
++            int lower = SpinLowerLimitScaled();
++            int upper = Math.Max(lower, SpinUpperLimitScaled());
++            int limit = Math.Clamp(_dynamicSpinLimitScaled, lower, upper);
++
++            int newLimit;
++            if (arrival >= upper)
++            {
++                if (covered)
++                {
++                    return;
++                }
++
++                newLimit = Math.Max(lower, limit - Math.Max(1, limit >> DynamicSpinLimitStepShift));
++            }
++            else if (arrival > limit / 2)
++            {
++                newLimit = Math.Min(upper, limit + Math.Max(1, _wakeLatencyUsecScaled >> DynamicSpinLimitStepShift));
++            }
++            else
++            {
++                return;
++            }
++
++            if (newLimit != _dynamicSpinLimitScaled)
++            {
++                _dynamicSpinLimitScaled = newLimit;
++            }
++        }
++
++        // --- Concurrent spinner cap control ---
++
++        private bool IsBeyondSpinnerCap(Counts registeredCounts) =>
++            registeredCounts.SpinnerCount > (_spinnerCap >> SpinnerCapShift);
++
++        // Applies the deferred spinner-cap adjustment once the worker's first dispatch after claiming a signal completes:
++        // a cap-refused trial that found work steps the cap up (capStep > 0); a spin claim that found no work steps it down (capStep < 0).
++        internal void RecordClaimOutcome(int capStep, bool empty)
++        {
++            if (capStep > 0 ? !empty : empty)
++            {
++                MoveSpinnerCap(capStep);
++            }
++        }
++
++        private void RecordSpinRunOut(int spinLimitScaled) => MoveSpinnerCap(WastedSpinCapStep(spinLimitScaled));
++
++        private int CapStepWakeLatencyScaled() => Math.Max(1 << UsecScaleShift, _wakeLatencyUsecScaled);
++
++        // Negative cap step for wastedScaled of unproductive spinning, shared across the current integer cap.
++        private int WastedSpinCapStep(int wastedScaled)
++        {
++            long divisor = (long)CapStepWakeLatencyScaled() * Math.Max(1, _spinnerCap >> SpinnerCapShift);
++            return -(int)Math.Clamp((long)wastedScaled * (SpinnerCapOne >> SpinnerCapStepShift) / divisor, 1, int.MaxValue);
++        }
++
++        // Positive cap step when an uncovered cap-refused thread is woken within the current spin limit: one spinner (SpinnerCapOne)
++        // discounted by the spin cost (1/2^SpinnerCapStepShift spinner per W) that catching the signal by spinning would have spent.
++        private int TrialCapStep(long arrivalTicks)
++        {
++            int arrival = ToScaledUsec(arrivalTicks);
++            if (arrival >= SpinLimitScaled())
++            {
++                return 0;
++            }
++
++            int spinCost = (int)((long)arrival * (SpinnerCapOne >> SpinnerCapStepShift) / CapStepWakeLatencyScaled());
++            return Math.Max(0, SpinnerCapOne - spinCost);
++        }
++
++        private void MoveSpinnerCap(int capStep)
++        {
++            int cap = _spinnerCap;
++            int newCap = (int)Math.Clamp((long)cap + capStep, SpinnerCapOne, int.MaxValue);
++            if (newCap != cap)
++            {
++                _spinnerCap = newCap;
++            }
++        }
++
+         private struct Counts : IEquatable<Counts>
+         {
+             private const byte SignalCountShift = 0;
+             private const byte WaiterCountShift = 16;
+             private const byte CountOfWaitersSignaledToWakeShift = 32;
++            private const byte SpinnerCountShift = 48;
+ 
+             private ulong _data;
+ 
+@@ -556,6 +774,32 @@ public void DecrementCountOfWaitersSignaledToWake()
+                 _data -= (ulong)1 << CountOfWaitersSignaledToWakeShift;
+             }
+ 
++            public ushort SpinnerCount
++            {
++                get => GetUInt16Value(SpinnerCountShift);
++            }
++
++            public void DecrementSpinnerCount()
++            {
++                Debug.Assert(SpinnerCount != 0);
++                _data -= (ulong)1 << SpinnerCountShift;
++            }
++
++            public Counts InterlockedIncrementSpinnerCount()
++            {
++                var countsAfterUpdate = new Counts(Interlocked.Add(ref _data, 1ul << SpinnerCountShift));
++                Debug.Assert(countsAfterUpdate.SpinnerCount != 0); // overflow check
++                return countsAfterUpdate;
++            }
++
++            // A plain read of the 64-bit field can tear on 32-bit platforms.
++            public readonly Counts ReadAtomic() =>
++#if TARGET_64BIT
++                new Counts(_data);
++#else
++                new Counts(Volatile.Read(in _data));
++#endif
++
+             public Counts InterlockedCompareExchange(Counts newCounts, Counts oldCounts) =>
+                 new Counts(Interlocked.CompareExchange(ref _data, newCounts._data, oldCounts._data));
+ 
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.WorkerThread.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.WorkerThread.cs
+index 60153fe1ef6..d4dd8db9fdc 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.WorkerThread.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.WorkerThread.cs
+@@ -18,6 +18,16 @@ private static partial class WorkerThread
+ 
+             private static readonly short SpuriousDispatchNoSpinThreshold = DetermineSpuriousDispatchNoSpinThreshold();
+ 
++            // Stopwatch ticks; -1 when the recency check is disabled.
++            private static readonly long SpuriousDispatchExternalWorkItemRecencyTicks = DetermineSpuriousDispatchExternalWorkItemRecencyTicks();
++
++            // Producers publish the external work item timestamp at most once per this many Stopwatch ticks to limit
++            // writes to the shared cache line, so the recency check may expire up to this much early.
++            // -1 when the recency check is disabled and producers do not need to publish anything.
++            internal static readonly long ExternalWorkItemTimestampGranularity =
++                SpuriousDispatchExternalWorkItemRecencyTicks < 0 ? -1 :
++                Math.Max(SpuriousDispatchExternalWorkItemRecencyTicks / 8, Stopwatch.Frequency / 100_000);
++
+             // This value represents an assumption of how much uncommitted stack space a worker thread may use in the future.
+             // Used in calculations to estimate when to throttle the rate of thread injection to reduce the possibility of
+             // preexisting threads from running out of memory when using new stack space in low-memory situations.
+@@ -44,9 +54,10 @@ private static short DetermineSpuriousDispatchNoSpinThreshold()
+                 // At more than this working threads we start parking threads after a spurious dispatch.
+                 short DefaultSpuriousDispatchNoSpinThreshold = (short)(Environment.ProcessorCount * 2 / 3);
+ 
+-                // When a worker is invited to dispatch work items but finds none, it may park without spinning first.
+-                // That is only preferable while more than this number of workers are still processing work and can take
+-                // the next request. Set to 0 to park without spinning when at least one other worker is still processing work.
++                // After a recent external thread request, park an empty dispatch without spinning when more than
++                // this number of workers are still processing work. Set to 0 to park when at least one other worker
++                // is processing work. With the recency check enabled, empty dispatches without a recent external
++                // request park at any worker count.
+                 short threshold =
+                     AppContextConfigHelper.GetInt16Config(
+                         "System.Threading.ThreadPool.SpuriousDispatchNoSpinThreshold",
+@@ -55,6 +66,26 @@ private static short DetermineSpuriousDispatchNoSpinThreshold()
+                 return threshold >= 0 ? threshold : DefaultSpuriousDispatchNoSpinThreshold;
+             }
+ 
++            private static long DetermineSpuriousDispatchExternalWorkItemRecencyTicks()
++            {
++                const int DefaultRecencyUsec = 250;
++
++                // This window, in microseconds, controls spinning after a spurious dispatch: within this long after an
++                // external work item is observed, a spurious dispatch spins before parking.
++                // Set to -1 to disable the recency check and retain only the processing-worker threshold.
++                int recencyUsec =
++                    AppContextConfigHelper.GetInt32Config(
++                        "System.Threading.ThreadPool.SpuriousDispatchExternalWorkItemRecencyUsec",
++                        "DOTNET_ThreadPool_SpuriousDispatchExternalWorkItemRecencyUsec",
++                        DefaultRecencyUsec);
++                if (recencyUsec < -1)
++                {
++                    recencyUsec = DefaultRecencyUsec;
++                }
++
++                return recencyUsec < 0 ? -1 : Stopwatch.Frequency * recencyUsec / 1_000_000;
++            }
++
+             /// <summary>
+             /// Semaphore for controlling how many threads are currently working.
+             /// </summary>
+@@ -124,9 +155,15 @@ private static void WorkerThreadStart()
+                 while (true)
+                 {
+                     bool noSpin = false;
+-                    while (noSpin ? semaphore.WaitNoSpin(timeoutMs) : semaphore.Wait(timeoutMs))
++                    while (true)
+                     {
+-                        noSpin = WorkerDoWork(threadPoolInstance);
++                        int claimCapStep = 0;
++                        if (!(noSpin ? semaphore.WaitNoSpin(timeoutMs) : semaphore.Wait(timeoutMs, out claimCapStep)))
++                        {
++                            break;
++                        }
++
++                        noSpin = WorkerDoWork(threadPoolInstance, claimCapStep);
+                     }
+ 
+                     // We've timed out waiting on the semaphore. Time to exit.
+@@ -139,9 +176,10 @@ private static void WorkerThreadStart()
+             }
+ 
+             // returns true if the worker should Wait without spinning.
+-            private static bool WorkerDoWork(PortableThreadPool threadPoolInstance)
++            private static bool WorkerDoWork(PortableThreadPool threadPoolInstance, int claimCapStep)
+             {
+-                bool spurious;
++                bool spurious = false;
++                bool didWork = false;
+                 short numProcessingWork;
+ 
+                 do
+@@ -154,11 +192,18 @@ private static bool WorkerDoWork(PortableThreadPool threadPoolInstance)
+                     {
+                         // We took the request, now we must Dispatch some work items.
+                         threadPoolInstance.NotifyDispatchProgress(Environment.TickCount);
+-                        switch (ThreadPoolWorkQueue.Dispatch())
++                        ThreadPoolWorkQueue.DispatchResult result = ThreadPoolWorkQueue.Dispatch();
++                        if (claimCapStep != 0)
++                        {
++                            s_semaphore.RecordClaimOutcome(claimCapStep, empty: result == ThreadPoolWorkQueue.DispatchResult.Spurious);
++                            claimCapStep = 0;
++                        }
++
++                        switch (result)
+                         {
+                             case ThreadPoolWorkQueue.DispatchResult.Spurious:
+                                 // We were invited but found no work. This is counterproductive. We may want to park.
+-                                spurious = true;
++                                spurious = !didWork;
+                                 break;
+ 
+                             case ThreadPoolWorkQueue.DispatchResult.ShouldStop:
+@@ -169,6 +214,7 @@ private static bool WorkerDoWork(PortableThreadPool threadPoolInstance)
+                             default:
+                                 // We did some work, but then there was nothing to do.
+                                 // Spin a bit before parking in case we are invited back.
++                                didWork = true;
+                                 spurious = false;
+                                 break;
+                         }
+@@ -187,10 +233,21 @@ private static bool WorkerDoWork(PortableThreadPool threadPoolInstance)
+                     // See `TryIncrementProcessingWork` for details about Saturated state.
+                 } while (!TryRemoveWorkingWorker(threadPoolInstance, out numProcessingWork));
+ 
+-                // Parking right away after a spurious dispatch is only worthwhile while other workers remain
+-                // processing work and can take the next request. When few workers are left, the next request is
+-                // likely to come to this thread, so it is cheaper to spin and stay available.
+-                return spurious && numProcessingWork > SpuriousDispatchNoSpinThreshold;
++                if (claimCapStep != 0)
++                {
++                    s_semaphore.RecordClaimOutcome(claimCapStep, empty: true);
++                }
++
++                // Spinners have already left NumProcessingWork, so a low processing count alone does not
++                // imply that another poller is useful. Preserve polling capacity for recent external producers,
++                // which can introduce another burst after the queues drain. For work produced entirely by
++                // workers, park empty dispatches promptly instead of competing with the productive workers.
++                // The clock is read only on this path, after an empty dispatch. A timestamp published after the
++                // clock read gives a negative difference, which counts as recent.
++                return spurious && (numProcessingWork > SpuriousDispatchNoSpinThreshold ||
++                        (SpuriousDispatchExternalWorkItemRecencyTicks >= 0 &&
++                         Stopwatch.GetTimestamp() - Volatile.Read(ref threadPoolInstance._separated.lastExternalWorkItemTimestamp)
++                            > SpuriousDispatchExternalWorkItemRecencyTicks));
+             }
+ 
+             // returns true if the worker is shutting down
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs
+index ec284dce761..3cf172e592b 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/PortableThreadPool.cs
+@@ -122,6 +122,12 @@ private struct CacheLineSeparated
+             /// <safety>This int occupies its own offset in the explicit layout and overlaps no other field, so accessing it cannot forge a managed reference or read out of bounds.</safety>
+             [FieldOffset(Internal.PaddingHelpers.CACHE_LINE_SIZE * 4 + sizeof(int))]
+             public safe int gateThreadRunningState;
++
++            // Stopwatch timestamp of a recent work item queued from outside the thread pool's workers,
++            // including items whose worker request was coalesced. See NotifyExternalWorkItemQueued.
++            /// <safety>This long occupies its own cache-line offset and overlaps no other field, so accessing it cannot forge a managed reference or read out of bounds.</safety>
++            [FieldOffset(Internal.PaddingHelpers.CACHE_LINE_SIZE * 5)]
++            public safe long lastExternalWorkItemTimestamp;
+         }
+ 
+         private long _currentSampleStartTime;
+@@ -484,6 +490,26 @@ private bool ShouldAdjustMaxWorkersActive(int currentTimeMs)
+             return _pendingBlockingAdjustment == PendingBlockingAdjustment.None;
+         }
+ 
++        internal void NotifyExternalWorkItemQueued()
++        {
++            long granularity = WorkerThread.ExternalWorkItemTimestampGranularity;
++            if (granularity < 0)
++            {
++                // The recency check is disabled.
++                return;
++            }
++
++            // Record external producers even when another request is already outstanding.
++            // Publish at most once per granularity interval to limit writes to the shared cache line.
++            long currentTimestamp = Stopwatch.GetTimestamp();
++            // This is only an advisory duplicate-write check; no acquire ordering is needed.
++            // Volatile.Read keeps the 64-bit read atomic on 32-bit platforms.
++            if (currentTimestamp - Volatile.Read(ref _separated.lastExternalWorkItemTimestamp) >= granularity)
++            {
++                Volatile.Write(ref _separated.lastExternalWorkItemTimestamp, currentTimestamp);
++            }
++        }
++
+         internal void EnsureWorkerRequested()
+         {
+             // Only one worker is requested at a time to mitigate Thundering Herd problem.
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.cs
+index 3d1428d0c53..26204c5d122 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Browser.cs
+@@ -92,6 +92,10 @@ internal static unsafe void EnsureWorkerRequested()
+ #endif
+         }
+ 
++        internal static void NotifyExternalWorkItemQueued()
++        {
++        }
++
+         internal static void NotifyWorkItemProgress()
+         {
+         }
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs
+index b32478fdf76..a18e9f5f6db 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Unix.cs
+@@ -69,6 +69,12 @@ internal static void NotifyThreadUnblocked()
+         internal static bool NotifyWorkItemComplete(ThreadInt64PersistentCounter.ThreadLocalNode threadLocalCompletionCountNode, int currentTimeMs) =>
+             PortableThreadPool.ThreadPoolInstance.NotifyWorkItemComplete(threadLocalCompletionCountNode, currentTimeMs);
+ 
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        internal static void NotifyExternalWorkItemQueued()
++        {
++            PortableThreadPool.ThreadPoolInstance.NotifyExternalWorkItemQueued();
++        }
++
+         /// <summary>
+         /// This method is called to request a new thread pool worker to handle pending work.
+         /// </summary>
+@@ -82,6 +88,7 @@ internal static void ReportThreadStatus(bool isWorking)
+             PortableThreadPool.ThreadPoolInstance.ReportThreadStatus(isWorking);
+         }
+ 
++#if FEATURE_MULTITHREADING
+         internal static RegisteredWaitHandle RegisterWaitForSingleObject(
+              WaitHandle waitObject,
+              WaitOrTimerCallback callBack,
+@@ -90,9 +97,9 @@ internal static RegisteredWaitHandle RegisterWaitForSingleObject(
+              bool executeOnlyOnce,
+              bool flowExecutionContext)
+         {
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+             return PortableThreadPool.RegisterWaitForSingleObject(waitObject, callBack, state, millisecondsTimeOutInterval, executeOnlyOnce, flowExecutionContext);
+         }
++#endif
+ 
+         [CLSCompliant(false)]
+         [SupportedOSPlatform("windows")]
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Wasi.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Wasi.cs
+index 5f983e1d3c4..337f8c62c32 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Wasi.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Wasi.cs
+@@ -81,6 +81,10 @@ internal static unsafe void EnsureWorkerRequested()
+         {
+         }
+ 
++        internal static void NotifyExternalWorkItemQueued()
++        {
++        }
++
+         internal static void NotifyWorkItemProgress()
+         {
+         }
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Windows.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Windows.cs
+index 223cea9c318..1e5773b4cc6 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Windows.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPool.Windows.cs
+@@ -162,6 +162,15 @@ internal static void NotifyThreadUnblocked()
+             }
+         }
+ 
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        internal static void NotifyExternalWorkItemQueued()
++        {
++            if (!ThreadPool.UseWindowsThreadPool)
++            {
++                PortableThreadPool.ThreadPoolInstance.NotifyExternalWorkItemQueued();
++            }
++        }
++
+         /// <summary>
+         /// This method is called to notify the thread pool about pending work.
+         /// It will start with an ordinary read to check if a request is already pending as we
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
+index 0f9c2d62d94..d1fbda3f5e9 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Threading/ThreadPoolWorkQueue.cs
+@@ -622,18 +622,23 @@ public void Enqueue(object callback, bool forceGlobal)
+             else
+ #endif
+             {
+-                ThreadPoolWorkQueueThreadLocals? tl;
+-                if (!forceGlobal && (tl = ThreadPoolWorkQueueThreadLocals.threadLocals) != null)
++                ThreadPoolWorkQueueThreadLocals? tl = ThreadPoolWorkQueueThreadLocals.threadLocals;
++                if (!forceGlobal && tl is not null)
+                 {
+                     tl.workStealingQueue.LocalPush(callback);
+                 }
+                 else
+                 {
+                     WorkQueue queue =
+-                        s_assignableWorkItemQueueCount > 0 && (tl = ThreadPoolWorkQueueThreadLocals.threadLocals) != null
++                        s_assignableWorkItemQueueCount > 0 && tl is not null
+                             ? tl.assignedGlobalWorkItemQueue
+                             : workItems;
+                     queue.Enqueue(callback);
++
++                    if (tl is null)
++                    {
++                        ThreadPool.NotifyExternalWorkItemQueued();
++                    }
+                 }
+             }
+ 
+@@ -673,6 +678,11 @@ private void EnqueueForPrioritizationExperiment(object callback, bool forceGloba
+             }
+ 
+             queue.Enqueue(callback);
++
++            if (tl is null)
++            {
++                ThreadPool.NotifyExternalWorkItemQueued();
++            }
+         }
+ #endif
+ 
+@@ -685,6 +695,7 @@ public void EnqueueAtHighPriority(object workItem)
+ 
+             highPriorityWorkItems.Enqueue(workItem);
+ 
++            ThreadPool.NotifyExternalWorkItemQueued();
+             ThreadPool.EnsureWorkerRequested();
+         }
+ 
+@@ -1395,9 +1406,11 @@ public static RegisteredWaitHandle RegisterWaitForSingleObject(
+             if (millisecondsTimeOutInterval > (uint)int.MaxValue && millisecondsTimeOutInterval != uint.MaxValue)
+                 throw new ArgumentOutOfRangeException(nameof(millisecondsTimeOutInterval), SR.ArgumentOutOfRange_LessEqualToIntegerMaxVal);
+ 
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+-
++#if !FEATURE_MULTITHREADING
++            throw new PlatformNotSupportedException();
++#else
+             return RegisterWaitForSingleObject(waitObject, callBack, state, millisecondsTimeOutInterval, executeOnlyOnce, true);
++#endif
+         }
+ 
+ #if !FEATURE_WASM_MANAGED_THREADS
+@@ -1415,9 +1428,11 @@ public static RegisteredWaitHandle UnsafeRegisterWaitForSingleObject(
+             if (millisecondsTimeOutInterval > (uint)int.MaxValue && millisecondsTimeOutInterval != uint.MaxValue)
+                 throw new ArgumentOutOfRangeException(nameof(millisecondsTimeOutInterval), SR.ArgumentOutOfRange_NeedNonNegOrNegative1);
+ 
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+-
++#if !FEATURE_MULTITHREADING
++            throw new PlatformNotSupportedException();
++#else
+             return RegisterWaitForSingleObject(waitObject, callBack, state, millisecondsTimeOutInterval, executeOnlyOnce, false);
++#endif
+         }
+ 
+ #if !FEATURE_WASM_MANAGED_THREADS
+@@ -1432,7 +1447,11 @@ public static RegisteredWaitHandle RegisterWaitForSingleObject(
+              )
+         {
+             ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeOutInterval, -1);
++#if !FEATURE_MULTITHREADING
++            throw new PlatformNotSupportedException();
++#else
+             return RegisterWaitForSingleObject(waitObject, callBack, state, (uint)millisecondsTimeOutInterval, executeOnlyOnce, true);
++#endif
+         }
+ 
+ #if !FEATURE_WASM_MANAGED_THREADS
+@@ -1448,8 +1467,6 @@ public static RegisteredWaitHandle UnsafeRegisterWaitForSingleObject(
+         {
+             ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeOutInterval, -1);
+ 
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+-
+             return RegisterWaitForSingleObject(waitObject, callBack, state, (uint)millisecondsTimeOutInterval, executeOnlyOnce, false);
+         }
+ 
+@@ -1466,10 +1483,11 @@ public static RegisteredWaitHandle RegisterWaitForSingleObject(
+         {
+             ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeOutInterval, -1);
+             ArgumentOutOfRangeException.ThrowIfGreaterThan(millisecondsTimeOutInterval, int.MaxValue);
+-
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+-
++#if !FEATURE_MULTITHREADING
++            throw new PlatformNotSupportedException();
++#else
+             return RegisterWaitForSingleObject(waitObject, callBack, state, (uint)millisecondsTimeOutInterval, executeOnlyOnce, true);
++#endif
+         }
+ 
+ #if !FEATURE_WASM_MANAGED_THREADS
+@@ -1485,10 +1503,11 @@ public static RegisteredWaitHandle UnsafeRegisterWaitForSingleObject(
+         {
+             ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeOutInterval, -1);
+             ArgumentOutOfRangeException.ThrowIfGreaterThan(millisecondsTimeOutInterval, int.MaxValue);
+-
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+-
++#if !FEATURE_MULTITHREADING
++            throw new PlatformNotSupportedException();
++#else
+             return RegisterWaitForSingleObject(waitObject, callBack, state, (uint)millisecondsTimeOutInterval, executeOnlyOnce, false);
++#endif
+         }
+ 
+ #if !FEATURE_WASM_MANAGED_THREADS
+@@ -1507,9 +1526,11 @@ bool executeOnlyOnce
+             ArgumentOutOfRangeException.ThrowIfLessThan(tm, -1, nameof(timeout));
+             ArgumentOutOfRangeException.ThrowIfGreaterThan(tm, int.MaxValue, nameof(timeout));
+ 
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+-
++#if !FEATURE_MULTITHREADING
++            throw new PlatformNotSupportedException();
++#else
+             return RegisterWaitForSingleObject(waitObject, callBack, state, (uint)tm, executeOnlyOnce, true);
++#endif
+         }
+ 
+ #if !FEATURE_WASM_MANAGED_THREADS
+@@ -1527,10 +1548,11 @@ bool executeOnlyOnce
+ 
+             ArgumentOutOfRangeException.ThrowIfLessThan(tm, -1, nameof(timeout));
+             ArgumentOutOfRangeException.ThrowIfGreaterThan(tm, int.MaxValue, nameof(timeout));
+-
+-            RuntimeFeature.ThrowIfMultithreadingIsNotSupported();
+-
++#if !FEATURE_MULTITHREADING
++            throw new PlatformNotSupportedException();
++#else
+             return RegisterWaitForSingleObject(waitObject, callBack, state, (uint)tm, executeOnlyOnce, false);
++#endif
+         }
+ 
+         public static bool QueueUserWorkItem(WaitCallback callBack) =>

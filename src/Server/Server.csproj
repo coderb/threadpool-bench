@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <!-- Fixed, so that only the client's runtime differs between runs. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>tpbench-server</AssemblyName>
+    <RootNamespace>ThreadPoolBench.Server</RootNamespace>
+  </PropertyGroup>
+</Project>
