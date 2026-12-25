@@ -93,6 +93,23 @@ few percent of throughput.
 
 The rows record the process's `DOTNET_*` environment variables, which can include local paths.
 
+## Deep idle states
+
+`scripts/cstate.sh` runs the three ceilings on http, hand-offs and the Redis-free cells in one pass, and records the
+time spent in each idle state per stage and each CPU's clock once a second. Run it once with every idle state enabled
+and once after `sudo cpupower idle-set -D 2` (`sudo cpupower idle-set -E` restores them), giving the server's and
+the client's CPUs:
+
+```
+scripts/cstate.sh on 8-15 2-7
+sudo cpupower idle-set -D 2
+scripts/cstate.sh off 8-15 2-7
+sudo cpupower idle-set -E
+python3 scripts/cscmp.py out/cstate-on.log out/cstate-off.log
+```
+
+It refuses to start when the idle states don't match `on` or `off`, or when the 1-minute load is over 2.
+
 ## License
 
 MIT. The patches under `corelib/` change dotnet/runtime, which is MIT licensed by the .NET Foundation and
